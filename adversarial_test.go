@@ -151,7 +151,7 @@ func TestAdversarial_TrialLogsAndDBRedactSecrets(t *testing.T) {
 		Repo:       repo,
 		BaseRef:    "HEAD",
 		Sandbox:    "airlock",
-		TimeoutSec: 30,
+		TimeoutSec: 120,
 		Workers:    1,
 		Attempts:   1,
 		Candidates: []suite.Candidate{

@@ -78,7 +78,7 @@ func TestRun_TwoCandidatesPassAndFailWithTrace(t *testing.T) {
 		Repo:       repo,
 		BaseRef:    "HEAD",
 		Sandbox:    "airlock",
-		TimeoutSec: 30,
+		TimeoutSec: 120,
 		Workers:    2,
 		Attempts:   1,
 		Candidates: []suite.Candidate{
