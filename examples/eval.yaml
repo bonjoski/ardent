@@ -1,0 +1,26 @@
+version: 1
+name: "local-model-prompt-ab"
+repo: "."
+base_ref: "HEAD"
+sandbox: "aegisbox"
+timeout_sec: 120
+workers: 2
+attempts: 1
+
+candidates:
+  - id: "gemma3-12b-baseline"
+    provider: "ollama"
+    model: "gemma3:12b"
+    system_prompt: "You are a careful Go engineer. Return minimal, well-tested unified diffs."
+  - id: "qwen25-coder-14b"
+    provider: "ollama"
+    model: "qwen2.5-coder:14b"
+    system_prompt: "Fix the bug cleanly without modifying test files."
+
+tasks:
+  - id: "fix-wal-race"
+    prompt: "Fix the race condition without adding global mutexes."
+    grader:
+      type: "command"
+      allowlisted_cmd: ["go", "test", "-race", "./..."]
+      max_diff_lines: 120

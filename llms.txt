@@ -1,0 +1,15 @@
+# ardent
+
+> Local sovereign model and prompt coding-task A/B evaluation harness for single-developer workstations (Apache-2.0, Go 1.27+).
+
+## CLI Commands
+- `ardent validate <eval.yaml> [--json]`: Strictly validates suite schema, SSRF bounds, and default-deny grader commands.
+- `ardent run <eval.yaml> [--workers N] [--attempts K] [--timeout S] [--remember] [--markdown|--json]`: Runs bounded sandboxed trials, persists redacted metrics to `~/.ardent/evals.db`, and writes failed trial traces to `~/.tinmind/traces/`.
+- `ardent list [--limit 25] [--json]`: Lists historical runs from `~/.ardent/evals.db`.
+- `ardent report <run-id> [--markdown|--json]`: Renders per-candidate pass rate, `pass@1`, latency, tokens/sec, and diff size.
+- `ardent compare <run-a> <run-b> [--markdown|--json]`: Side-by-side delta comparison between two eval runs.
+
+## Docs
+- [README.md](README.md)
+- [docs/use-cases/01-local-model-and-prompt-ab-evals.md](docs/use-cases/01-local-model-and-prompt-ab-evals.md)
+- [examples/eval.yaml](examples/eval.yaml)

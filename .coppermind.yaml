@@ -1,0 +1,8 @@
+scope: bonjoski/ardent
+paths:
+  pkg/suite: bonjoski/ardent/suite
+  pkg/store: bonjoski/ardent/store
+  pkg/provider: bonjoski/ardent/provider
+  pkg/sandbox: bonjoski/ardent/sandbox
+  pkg/grader: bonjoski/ardent/grader
+  pkg/runner: bonjoski/ardent/runner
