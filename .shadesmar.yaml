@@ -1,0 +1,11 @@
+controls:
+  - match: readConfinedFile
+    badge: fs_confinement
+  - match: checkNoSymlinkIfExists
+    badge: fs_confinement
+  - match: mkdirAllRoot
+    badge: fs_confinement
+  - match: IsProtectedTestPath
+    badge: input_validation
+  - match: IsExplicitLoopbackHost
+    badge: loopback_guard
