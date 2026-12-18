@@ -1,3 +1,6 @@
+//go:debug tlskex=no256ecc
+//go:debug tlsdemote256ecc=0
+
 package main
 
 import (
