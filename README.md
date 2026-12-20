@@ -94,6 +94,7 @@ ardent run examples/eval.yaml --remember
 | **SSRF & DNS Rebinding Defense** | Loopback IP-pinned fail-closed | Local `ollama`/`mlx` dialers resolve DNS, assert every IP is `Unmap().IsLoopback()`, disable HTTP redirects, and ignore `HTTP_PROXY`. |
 | **Biometric Friction & Redaction** | `0` prompts for local models; max `1` amortized BYO-key prompt | `locksmith get` is amortized once upfront and zeroized on exit; all DB rows and `tinmind` traces pass through `tinmind/pkg/redact`. |
 | **Runaway Trial DoS Bounds** | Hard wall-clock timeout & `4 MiB` output cap | Per-trial `context.WithTimeout`, `4 MiB` stdout/stderr `cappedBuffer`, `2 MiB` patch cap, and `256 MiB` checkout cap. |
+| **PPMS v1 / EPVP 1.0 Policy** | Fail-closed startup & schema enforcement | Embedded `policy.manifest.json`, `ardent policy manifest\|validate --stdin`, and `BONJOSKI_POLICY_ARDENT` runtime enforcement (`64 KiB` cap). |
 
 ## License
 

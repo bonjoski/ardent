@@ -14,6 +14,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/bonjoski/ardent/pkg/epvp"
 	"github.com/bonjoski/ardent/pkg/runner"
 	"github.com/bonjoski/ardent/pkg/store"
 	"github.com/bonjoski/ardent/pkg/suite"
@@ -21,26 +22,43 @@ import (
 )
 
 func main() {
-	os.Exit(runCLI(os.Args[1:], os.Stdout, os.Stderr))
+	os.Exit(runCLIWithIO(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
 func runCLI(args []string, stdout, stderr io.Writer) int {
+	return runCLIWithIO(args, os.Stdin, stdout, stderr)
+}
+
+func runCLIWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		printUsage(stdout)
 		return 1
 	}
 
+	var activePolicy epvp.Policy
+	var policyActive bool
+	if args[0] != "policy" && args[0] != "help" && args[0] != "-h" && args[0] != "--help" {
+		var pErr error
+		activePolicy, policyActive, pErr = epvp.LoadFromEnv()
+		if pErr != nil {
+			fmt.Fprintf(stderr, "ardent: %v (hint: validate with 'ardent policy validate --stdin' or unset %s)\n", pErr, epvp.PolicyEnvVar)
+			return 1
+		}
+	}
+
 	switch args[0] {
 	case "validate":
-		return cmdValidate(args[1:], stdout, stderr)
+		return cmdValidate(args[1:], stdout, stderr, activePolicy, policyActive)
 	case "run":
-		return cmdRun(args[1:], stdout, stderr)
+		return cmdRun(args[1:], stdout, stderr, activePolicy, policyActive)
 	case "list", "ls":
 		return cmdList(args[1:], stdout, stderr)
 	case "report":
 		return cmdReport(args[1:], stdout, stderr)
 	case "compare":
 		return cmdCompare(args[1:], stdout, stderr)
+	case "policy":
+		return cmdPolicy(args[1:], stdin, stdout, stderr)
 	case "version", "--version", "-v":
 		return cmdVersion(args[1:], stdout, stderr)
 	case "help", "-h", "--help":
@@ -66,6 +84,7 @@ Usage:
   ardent list [--limit 25] [--json]                     List recorded eval runs from ~/.ardent/evals.db
   ardent report <run-id> [--markdown] [--json]          Render per-candidate leaderboard for a run
   ardent compare <run-a> <run-b> [--markdown] [--json]  Compare two runs side-by-side
+  ardent policy <manifest|validate> [flags]             Inspect PPMS v1 manifest or validate EPVP 1.0 policy (--stdin)
   ardent version [--json]                               Print version
 `, normalizedVersion())
 }
@@ -107,7 +126,7 @@ func parseInterspersedFlags(fs *flag.FlagSet, args []string) error {
 	return fs.Parse(reordered)
 }
 
-func cmdValidate(args []string, stdout, stderr io.Writer) int {
+func cmdValidate(args []string, stdout, stderr io.Writer, activePolicy epvp.Policy, policyActive bool) int {
 	fs := flag.NewFlagSet("validate", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	asJSON := fs.Bool("json", false, "emit JSON output")
@@ -127,6 +146,16 @@ func cmdValidate(args []string, stdout, stderr io.Writer) int {
 		}
 		return 1
 	}
+	if policyActive {
+		if pErr := activePolicy.EnforceSuite(s, 0, 0, 0); pErr != nil {
+			if *asJSON {
+				_ = json.NewEncoder(stdout).Encode(map[string]any{"valid": false, "error": pErr.Error()})
+			} else {
+				fmt.Fprintf(stderr, "policy violation: %v\n", pErr)
+			}
+			return 1
+		}
+	}
 	if *asJSON {
 		_ = json.NewEncoder(stdout).Encode(map[string]any{
 			"valid":      true,
@@ -144,7 +173,7 @@ func cmdValidate(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func cmdRun(args []string, stdout, stderr io.Writer) int {
+func cmdRun(args []string, stdout, stderr io.Writer, activePolicy epvp.Policy, policyActive bool) int {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	dbPath := fs.String("db", "", "override SQLite leaderboard DB path (default ~/.ardent/evals.db)")
@@ -168,6 +197,12 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintf(stderr, "suite validation failed: %v\n", err)
 		return 1
+	}
+	if policyActive {
+		if pErr := activePolicy.EnforceSuite(s, *workers, *attempts, *timeoutSec); pErr != nil {
+			fmt.Fprintf(stderr, "policy violation: %v\n", pErr)
+			return 1
+		}
 	}
 
 	st, err := store.Open(*dbPath)

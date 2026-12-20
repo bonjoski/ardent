@@ -8,6 +8,7 @@
 - `ardent list [--limit 25] [--json]`: Lists historical runs from `~/.ardent/evals.db`.
 - `ardent report <run-id> [--markdown|--json]`: Renders per-candidate pass rate, `pass@1`, latency, tokens/sec, and diff size.
 - `ardent compare <run-a> <run-b> [--markdown|--json]`: Side-by-side delta comparison between two eval runs.
+- `ardent policy <manifest|validate> [--json|--stdin]`: Emits embedded PPMS v1 `policy.manifest.json` or validates EPVP 1.0 JSON envelopes on `stdin` (`64 KiB` cap); runtime honors `BONJOSKI_POLICY_ARDENT` fail-closed.
 
 ## Docs
 - [README.md](README.md)
