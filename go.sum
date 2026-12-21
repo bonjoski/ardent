@@ -1,5 +1,5 @@
-github.com/bonjoski/tinmind v0.2.0 h1:tVYQT+PT0DeDy8uuGGDctFNlZ64pU25Es19hEO2b43c=
-github.com/bonjoski/tinmind v0.2.0/go.mod h1:lq6pQgUPr4N9/Mhtwo8pUcbaaltzDxCxOBMPr0Jty40=
+github.com/bonjoski/tinmind v0.2.1 h1:oWfrEjAygXX49e55nxaM5ba1cpzRMLhTpxBoAnPU2tc=
+github.com/bonjoski/tinmind v0.2.1/go.mod h1:pL03KSGF/B+UcOAqnlPwPv0Eh6qmXjoQ9DhiZGKREnA=
 github.com/dustin/go-humanize v1.1.0 h1:dbKTrvD0klcbBV/h4AWJdMuZogJACoMlvWIWZ5b2xWg=
 github.com/dustin/go-humanize v1.1.0/go.mod h1:hc1CvRkJMsgxqjmjMQF3QNRAZBwY8AXBAzKYoSX9sFI=
 github.com/google/pprof v0.0.0-20261016150608-1facf8f91b50 h1:PlNWJRxu5APSV0pWqfIsZ0qt9OOGHSWfZQ4zvx+WgWs=
