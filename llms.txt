@@ -4,7 +4,8 @@
 
 ## CLI Commands
 - `ardent validate <eval.yaml> [--json]`: Strictly validates suite schema, SSRF bounds, and default-deny grader commands.
-- `ardent run <eval.yaml> [--workers N] [--attempts K] [--timeout S] [--remember] [--markdown|--json]`: Runs bounded sandboxed trials, persists redacted metrics to `~/.ardent/evals.db`, and writes failed trial traces to `~/.tinmind/traces/`.
+- `ardent run <eval.yaml> [--workers N] [--attempts K] [--timeout S] [--candidate GLOBS] [--task GLOBS] [--cache] [--fail-fast-attempts] [--remember] [--markdown|--json]`: Runs bounded sandboxed trials with local-GPU candidate-barrier scheduling, optional glob filtering, SHA-256 deterministic `trial_cache`, and fail-fast `pass^k` attempts; persists redacted metrics (`inference_ms`, `grade_ms`) to `~/.ardent/evals.db` and writes failed trial traces to `~/.tinmind/traces/`.
+- `ardent cache <stats|clear> [--db ...] [--yes] [--json]`: Inspects or truncates the deterministic SQLite `trial_cache` table (`clear` requires `--yes`).
 - `ardent list [--limit 25] [--json]`: Lists historical runs from `~/.ardent/evals.db`.
 - `ardent report <run-id> [--markdown|--json]`: Renders per-candidate pass rate, `pass@1`, latency, tokens/sec, and diff size.
 - `ardent compare <run-a> <run-b> [--markdown|--json]`: Side-by-side delta comparison between two eval runs.
@@ -13,4 +14,5 @@
 ## Docs
 - [README.md](README.md)
 - [docs/use-cases/01-local-model-and-prompt-ab-evals.md](docs/use-cases/01-local-model-and-prompt-ab-evals.md)
+- [docs/use-cases/high-throughput-local-evals.md](docs/use-cases/high-throughput-local-evals.md)
 - [examples/eval.yaml](examples/eval.yaml)

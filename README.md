@@ -52,7 +52,7 @@ go install github.com/bonjoski/ardent/cmd/ardent@latest
 
 ## 💡 Core Use Cases & Recipes
 
-For a full walkthrough, see [Local Model & Prompt A/B Evals](docs/use-cases/01-local-model-and-prompt-ab-evals.md).
+For walkthroughs, see [Local Model & Prompt A/B Evals](docs/use-cases/01-local-model-and-prompt-ab-evals.md) and [High-Throughput Local Evals & Semantic Grading](docs/use-cases/high-throughput-local-evals.md).
 
 ### Recipe 1: A/B Test Two Local Ollama Models on a Real Go Bugfix
 
@@ -83,6 +83,46 @@ tinmind replay tm-20261211-deadbeef
 ```bash
 ardent run examples/eval.yaml --remember
 ```
+
+### Recipe 5: High-Throughput Local Evals with `json_assertions` & Caching
+
+Tune local Ollama/MLX candidates with grammar-constrained JSON output (`format: "json"`), disabled thinking (`think: false`), bounded output budgets (`max_tokens`), warm-weight pinning (`keep_alive`), and per-candidate `workers` (serialized via local-GPU candidate barriers so two large models never thrash VRAM). Pair with deterministic `json_assertions`, glob filtering, `--fail-fast-attempts`, and opt-in SHA-256 `trial_cache` (`temperature: 0` direct-LLM calls only):
+
+```yaml
+candidates:
+  - id: "fast-local"
+    provider: "ollama"
+    model: "gemma4:e4b"
+    temperature: 0
+    workers: 2
+    max_tokens: 1024
+    think: false
+    format: "json"
+    keep_alive: "5m"
+tasks:
+  - id: "audit-01"
+    prompt: "Audit diff.go and return strict JSON with keys: decision, findings."
+    context_files: ["diff.go"]
+    grader:
+      type: "json-schema"
+      required_json_keys: ["decision", "findings"]
+      json_assertions:
+        - path: "decision"
+          type: "string"
+          in: ["approve", "block"]
+          case_insensitive: true
+        - path: "findings"
+          type: "array"
+          min_len: 1
+```
+
+```bash
+ardent run eval.yaml --candidate "fast-*" --task "audit-*" --cache --fail-fast-attempts
+ardent cache stats
+ardent cache clear --yes
+```
+
+See [High-Throughput Local Evals & Semantic Grading](docs/use-cases/high-throughput-local-evals.md) for full tuning, `inference_ms`/`grade_ms` telemetry, and assertion bounds.
 
 ## Security & Operational Guarantees
 
