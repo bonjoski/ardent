@@ -31,3 +31,7 @@ func (p *SlotPool) acquirePlatform(ctx context.Context) (func(), error) {
 func configureProcessGroup(cmd *exec.Cmd) {
 	cmd.WaitDelay = 2 * time.Second
 }
+
+func tryCloneWorkspaceCoW(_ context.Context, _, _ string) (bool, error) {
+	return false, nil
+}

@@ -653,3 +653,459 @@ func TestRun_StopsDispatchingOnContextCancel(t *testing.T) {
 		t.Fatalf("expected cancelled run with 1 completed trial, got %+v", rep.Run)
 	}
 }
+
+func installGitShim(t *testing.T) string {
+	t.Helper()
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("LookPath(git): %v", err)
+	}
+	shimDir := t.TempDir()
+	logPath := filepath.Join(shimDir, "git.log")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"" + logPath + "\"\nexec \"" + realGit + "\" \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(shimDir, "git"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return logPath
+}
+
+func countGitSubcmd(t *testing.T, logPath, subcmd string) int {
+	t.Helper()
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0
+		}
+		t.Fatal(err)
+	}
+	count := 0
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if strings.Contains(line, " "+subcmd+" ") || strings.HasPrefix(line, subcmd+" ") {
+			count++
+		}
+	}
+	return count
+}
+
+func TestRun_ZeroCheckoutFastPathAndSingleSnapshotCounts(t *testing.T) {
+	// Case 1: json-schema-only suite with shared context_files => 1 rev-parse, 0 archive, 1 show.
+	repo := createSampleGitRepo(t)
+	gitLogJSON := installGitShim(t)
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ardent", "evals.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	sJSON := &suite.Suite{
+		Version:    1,
+		Name:       "zero-checkout",
+		Repo:       repo,
+		BaseRef:    "HEAD",
+		Sandbox:    "airlock",
+		TimeoutSec: 30,
+		Workers:    2,
+		Attempts:   2,
+		Candidates: []suite.Candidate{
+			{ID: "c1", Provider: "ollama", Model: "m1"},
+			{ID: "c2", Provider: "ollama", Model: "m2"},
+		},
+		Tasks: []suite.Task{
+			{ID: "t1", Prompt: "check", ContextFiles: []string{"calc.go"}, Grader: suite.GraderConfig{Type: "json-schema", RequiredJSONKeys: []string{"ok"}}},
+			{ID: "t2", Prompt: "check", ContextFiles: []string{"./calc.go"}, Grader: suite.GraderConfig{Type: "json-schema", RequiredJSONKeys: []string{"ok"}}},
+		},
+	}
+	if err := sJSON.NormalizeAndValidate(); err != nil {
+		t.Fatal(err)
+	}
+	var sawContext atomic.Int32
+	rep, err := Run(context.Background(), sJSON, Options{
+		Store:    st,
+		TraceDir: filepath.Join(tmp, "traces"),
+		SlotDir:  filepath.Join(tmp, "slots"),
+		ClientFactory: func(_ suite.Candidate, _ time.Duration) (provider.Client, error) {
+			return &fakeProviderClient{
+				generateFn: func(_ context.Context, req provider.GenerateRequest) (*provider.GenerateResponse, error) {
+					if strings.Contains(req.UserPrompt, "func Add(a, b int)") {
+						sawContext.Add(1)
+					}
+					return &provider.GenerateResponse{Content: `{"ok":true}`, OutputTokens: 10}, nil
+				},
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("json-schema Run failed: %v", err)
+	}
+	if rep.Run.PassedTrials != 8 || sawContext.Load() != 8 {
+		t.Fatalf("expected 8/8 passing trials with context injected, passed=%d sawContext=%d", rep.Run.PassedTrials, sawContext.Load())
+	}
+	if got := countGitSubcmd(t, gitLogJSON, "rev-parse"); got != 1 {
+		t.Fatalf("json-schema rev-parse calls = %d, want 1", got)
+	}
+	if got := countGitSubcmd(t, gitLogJSON, "archive"); got != 0 {
+		t.Fatalf("json-schema archive calls = %d, want 0 (zero-checkout violated)", got)
+	}
+	if got := countGitSubcmd(t, gitLogJSON, "show"); got != 1 {
+		t.Fatalf("json-schema show calls = %d, want 1 (shared context cache missed)", got)
+	}
+
+	// Case 2: command suite across 8 trials => 1 rev-parse, 1 archive (single base snapshot!).
+	gitLogCmd := installGitShim(t)
+	sCmd := &suite.Suite{
+		Version:    1,
+		Name:       "single-snapshot",
+		Repo:       repo,
+		BaseRef:    "HEAD",
+		Sandbox:    "airlock",
+		TimeoutSec: 30,
+		Workers:    2,
+		Attempts:   2,
+		Candidates: []suite.Candidate{
+			{ID: "c1", Provider: "ollama", Model: "m1"},
+			{ID: "c2", Provider: "ollama", Model: "m2"},
+		},
+		Tasks: []suite.Task{
+			{
+				ID:           "t1",
+				Prompt:       "fix",
+				ContextFiles: []string{"calc.go"},
+				Grader:       suite.GraderConfig{Type: "command", AllowlistedCmd: []string{"true"}, MaxDiffLines: 20},
+			},
+			{
+				ID:           "t2",
+				Prompt:       "fix",
+				ContextFiles: []string{"calc.go"},
+				Grader:       suite.GraderConfig{Type: "command", AllowlistedCmd: []string{"true"}, MaxDiffLines: 20},
+			},
+		},
+	}
+	if err := sCmd.NormalizeAndValidate(); err != nil {
+		t.Fatal(err)
+	}
+	fixDiff := "```diff\ndiff --git a/calc.go b/calc.go\n--- a/calc.go\n+++ b/calc.go\n@@ -1,3 +1,3 @@\n package sample\n \n-func Add(a, b int) int { return a - b }\n+func Add(a, b int) int { return a + b }\n```"
+	repCmd, err := Run(context.Background(), sCmd, Options{
+		Store:      st,
+		TraceDir:   filepath.Join(tmp, "traces"),
+		SlotDir:    filepath.Join(tmp, "slots"),
+		GraderExec: sandbox.LocalExecutor{},
+		ClientFactory: func(_ suite.Candidate, _ time.Duration) (provider.Client, error) {
+			return &fakeProviderClient{
+				generateFn: func(_ context.Context, _ provider.GenerateRequest) (*provider.GenerateResponse, error) {
+					return &provider.GenerateResponse{Content: fixDiff, OutputTokens: 12}, nil
+				},
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("command Run failed: %v", err)
+	}
+	if repCmd.Run.PassedTrials != 8 {
+		t.Fatalf("expected 8/8 passing command trials, got %+v", repCmd.Run)
+	}
+	if got := countGitSubcmd(t, gitLogCmd, "rev-parse"); got != 1 {
+		t.Fatalf("command rev-parse calls = %d, want 1", got)
+	}
+	if got := countGitSubcmd(t, gitLogCmd, "archive"); got != 1 {
+		t.Fatalf("command archive calls = %d, want 1 (single snapshot violated)", got)
+	}
+}
+
+func TestRun_SlotPoolNotHeldDuringInference(t *testing.T) {
+	repo := createSampleGitRepo(t)
+	tmp := t.TempDir()
+	slotDir := filepath.Join(tmp, "slots")
+	st, err := store.Open(filepath.Join(tmp, "ardent", "evals.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Externally hold both slots while two concurrent remote candidates execute Generate().
+	// Both must hit the rendezvous barrier BEFORE we release the slots for command grading.
+	pool, err := sandbox.NewSlotPool(slotDir, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	releaseExt1, err := pool.Acquire(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	releaseExt2, err := pool.Acquire(context.Background())
+	if err != nil {
+		releaseExt1()
+		t.Fatal(err)
+	}
+	releaseAll := func() {
+		releaseExt1()
+		releaseExt2()
+	}
+
+	s := &suite.Suite{
+		Version:    1,
+		Name:       "slot-scoping",
+		Repo:       repo,
+		BaseRef:    "HEAD",
+		Sandbox:    "airlock",
+		TimeoutSec: 5,
+		Workers:    2,
+		Attempts:   1,
+		Candidates: []suite.Candidate{
+			{ID: "remote-a", Provider: "openai-compat", Endpoint: "http://127.0.0.1:8080", Model: "m1"},
+			{ID: "remote-b", Provider: "openai-compat", Endpoint: "http://127.0.0.1:8080", Model: "m2"},
+		},
+		Tasks: []suite.Task{
+			{ID: "t1", Prompt: "fix", Grader: suite.GraderConfig{Type: "command", AllowlistedCmd: []string{"true"}, MaxDiffLines: 20}},
+		},
+	}
+	if err := s.NormalizeAndValidate(); err != nil {
+		releaseAll()
+		t.Fatal(err)
+	}
+
+	var arrived atomic.Int32
+	bothInGenerate := make(chan struct{})
+	fixDiff := "```diff\ndiff --git a/calc.go b/calc.go\n--- a/calc.go\n+++ b/calc.go\n@@ -1,3 +1,3 @@\n package sample\n \n-func Add(a, b int) int { return a - b }\n+func Add(a, b int) int { return a + b }\n```"
+
+	go func() {
+		select {
+		case <-bothInGenerate:
+			releaseAll()
+		case <-time.After(3 * time.Second):
+			releaseAll()
+		}
+	}()
+
+	rep, err := Run(context.Background(), s, Options{
+		Store:      st,
+		TraceDir:   filepath.Join(tmp, "traces"),
+		SlotDir:    slotDir,
+		GraderExec: sandbox.LocalExecutor{},
+		Workers:    2,
+		ClientFactory: func(_ suite.Candidate, _ time.Duration) (provider.Client, error) {
+			return &fakeProviderClient{
+				generateFn: func(_ context.Context, _ provider.GenerateRequest) (*provider.GenerateResponse, error) {
+					if arrived.Add(1) == 2 {
+						close(bothInGenerate)
+					}
+					select {
+					case <-bothInGenerate:
+					case <-time.After(2 * time.Second):
+						return nil, errors.New("timed out waiting for concurrent Generate (SlotPool blocked inference)")
+					}
+					return &provider.GenerateResponse{Content: fixDiff, OutputTokens: 5}, nil
+				},
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if rep.Run.PassedTrials != 2 {
+		t.Fatalf("unexpected passed trials: %+v (trials=%+v)", rep.Run, rep.Trials)
+	}
+}
+
+func TestRun_SharedGraderGoCacheNeverMountedIntoAgentAndPhaseTelemetry(t *testing.T) {
+	repo := createSampleGitRepo(t)
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ardent", "evals.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	shimDir := t.TempDir()
+	agentCacheLog := filepath.Join(tmp, "agent-gocache.txt")
+	graderCacheLog := filepath.Join(tmp, "grader-gocache.txt")
+	sentinelDir := filepath.Join(tmp, "caller-sentinel-gocache")
+	if err := os.MkdirAll(sentinelDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	agentScript := "#!/bin/sh\nprintf '%s' \"$GOCACHE\" > \"" + agentCacheLog + "\"\nsleep 0.04\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(shimDir, "agy"), []byte(agentScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	realGo, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	goScript := "#!/bin/sh\nprintf '%s\\n' \"$GOCACHE\" >> \"" + graderCacheLog + "\"\nsleep 0.04\nexec \"" + realGo + "\" \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(shimDir, "go"), []byte(goScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	// Regression: macOS TMPDIR=/tmp symlink must not break EnsureSafeDir on generated GOCACHE dirs.
+	t.Setenv("TMPDIR", "/tmp")
+
+	goScript = "#!/bin/sh\nprintf '%s\\n' \"$PWD|$GOCACHE\" >> \"" + graderCacheLog + "\"\nsleep 0.04\nexec \"" + realGo + "\" \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(shimDir, "go"), []byte(goScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	s := &suite.Suite{
+		Version:    1,
+		Name:       "gocache-isolation",
+		Repo:       repo,
+		BaseRef:    "HEAD",
+		Sandbox:    "airlock",
+		TimeoutSec: 30,
+		Workers:    2,
+		Attempts:   1,
+		Candidates: []suite.Candidate{
+			{ID: "llm", Provider: "ollama", Model: "m1"},
+			{ID: "llm-b", Provider: "ollama", Model: "m2"},
+			{ID: "agent-cand", Provider: "agent", AgentCmd: []string{"agy"}},
+		},
+		Tasks: []suite.Task{
+			{ID: "t1", Prompt: "fix", Grader: suite.GraderConfig{Type: "command", AllowlistedCmd: []string{"go", "test", "./..."}, MaxDiffLines: 20}},
+			{ID: "t2", Prompt: "fix", Grader: suite.GraderConfig{Type: "command", AllowlistedCmd: []string{"go", "test", "./..."}, MaxDiffLines: 20}},
+		},
+	}
+	if err := s.NormalizeAndValidate(); err != nil {
+		t.Fatal(err)
+	}
+	fixDiff := "```diff\ndiff --git a/calc.go b/calc.go\n--- a/calc.go\n+++ b/calc.go\n@@ -1,3 +1,3 @@\n package sample\n \n-func Add(a, b int) int { return a - b }\n+func Add(a, b int) int { return a + b }\n```"
+
+	rep, err := Run(context.Background(), s, Options{
+		Store:      st,
+		TraceDir:   filepath.Join(tmp, "traces"),
+		SlotDir:    filepath.Join(tmp, "slots"),
+		GraderExec: &sandbox.LocalExecutor{},
+		AgentExec:  &sandbox.LocalExecutor{GoCacheDir: sentinelDir},
+		ClientFactory: func(_ suite.Candidate, _ time.Duration) (provider.Client, error) {
+			return &fakeProviderClient{
+				generateFn: func(_ context.Context, _ provider.GenerateRequest) (*provider.GenerateResponse, error) {
+					time.Sleep(45 * time.Millisecond)
+					return &provider.GenerateResponse{Content: fixDiff, OutputTokens: 20}, nil
+				},
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+
+	graderLinesRaw, err := os.ReadFile(graderCacheLog)
+	if err != nil {
+		t.Fatalf("read grader gocache log: %v", err)
+	}
+	graderLines := strings.Split(strings.TrimSpace(string(graderLinesRaw)), "\n")
+	if len(graderLines) < 4 {
+		t.Fatalf("expected >=4 grader go invocations (2 tasks x 2 llm candidates), got %v", graderLines)
+	}
+	distinctCaches := make(map[string]int)
+	for _, line := range graderLines {
+		_, cachePath, ok := strings.Cut(line, "|")
+		if !ok || cachePath == "" {
+			t.Fatalf("malformed grader log line %q", line)
+		}
+		distinctCaches[cachePath]++
+	}
+	if len(distinctCaches) != 2 {
+		t.Fatalf("expected exactly 2 per-candidate grader GOCACHE dirs (no cross-candidate sharing), got %v", distinctCaches)
+	}
+	for cachePath, count := range distinctCaches {
+		if count < 2 {
+			t.Fatalf("expected each candidate's tasks to share its GOCACHE (%q used %d times)", cachePath, count)
+		}
+		if _, err := os.Stat(cachePath); !os.IsNotExist(err) {
+			t.Fatalf("expected run-scoped grader GOCACHE %q to be cleaned up on exit", cachePath)
+		}
+	}
+
+	agentCacheRaw, err := os.ReadFile(agentCacheLog)
+	if err != nil {
+		t.Fatalf("read agent gocache log: %v", err)
+	}
+	agentCache := strings.TrimSpace(string(agentCacheRaw))
+	if agentCache == "" || distinctCaches[agentCache] > 0 || agentCache == sentinelDir {
+		t.Fatalf("security failure: agent received unsafe/shared GOCACHE=%q (caches=%v sentinel=%q)", agentCache, distinctCaches, sentinelDir)
+	}
+
+	// Verify phase telemetry recorded accurately on llm trials.
+	for _, tr := range rep.Trials {
+		if tr.CandidateID == "llm" {
+			if tr.InferenceDuration < 30*time.Millisecond {
+				t.Fatalf("expected llm InferenceDuration >= 30ms, got %v", tr.InferenceDuration)
+			}
+			if tr.GradeDuration < 30*time.Millisecond {
+				t.Fatalf("expected llm GradeDuration >= 30ms, got %v", tr.GradeDuration)
+			}
+		}
+	}
+}
+
+func TestRun_ZeroCheckoutSymlinkContextFileFailsClosed(t *testing.T) {
+	repo := createSampleGitRepo(t)
+	if err := os.Symlink("/etc/passwd", filepath.Join(repo, "evil_link")); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("git", "-C", repo, "add", "evil_link")
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git add: %v (%s)", err, out)
+	}
+	cmd = exec.Command("git", "-C", repo, "commit", "--no-gpg-sign", "-m", "add symlink")
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com",
+		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git commit: %v (%s)", err, out)
+	}
+
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ardent", "evals.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	s := &suite.Suite{
+		Version:    1,
+		Name:       "symlink-ctx",
+		Repo:       repo,
+		BaseRef:    "HEAD",
+		Sandbox:    "airlock",
+		TimeoutSec: 30,
+		Workers:    1,
+		Attempts:   1,
+		Candidates: []suite.Candidate{{ID: "c1", Provider: "ollama", Model: "m1"}},
+		Tasks: []suite.Task{{
+			ID:           "t1",
+			Prompt:       "read file",
+			ContextFiles: []string{"evil_link"},
+			Grader:       suite.GraderConfig{Type: "json-schema", RequiredJSONKeys: []string{"ok"}},
+		}},
+	}
+	if err := s.NormalizeAndValidate(); err != nil {
+		t.Fatal(err)
+	}
+	var genCalls atomic.Int32
+	rep, err := Run(context.Background(), s, Options{
+		Store:    st,
+		TraceDir: filepath.Join(tmp, "traces"),
+		SlotDir:  filepath.Join(tmp, "slots"),
+		ClientFactory: func(_ suite.Candidate, _ time.Duration) (provider.Client, error) {
+			return &fakeProviderClient{
+				generateFn: func(_ context.Context, _ provider.GenerateRequest) (*provider.GenerateResponse, error) {
+					genCalls.Add(1)
+					return &provider.GenerateResponse{Content: `{"ok":true}`}, nil
+				},
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Run returned unexpected error: %v", err)
+	}
+	if genCalls.Load() != 0 {
+		t.Fatalf("Generate must not be called for symlink context file, got %d calls", genCalls.Load())
+	}
+	if len(rep.Trials) != 1 || rep.Trials[0].Passed || !strings.Contains(rep.Trials[0].FailureReason, "build prompt context") {
+		t.Fatalf("expected fail-closed prompt context rejection, got %+v", rep.Trials)
+	}
+}

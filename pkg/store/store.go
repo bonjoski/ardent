@@ -46,20 +46,22 @@ type Run struct {
 
 // TrialResult captures deterministic metrics for one (Task x Candidate x Attempt) execution.
 type TrialResult struct {
-	RunID         string        `json:"run_id"`
-	TaskID        string        `json:"task_id"`
-	CandidateID   string        `json:"candidate_id"`
-	Attempt       int           `json:"attempt"`
-	Passed        bool          `json:"passed"`
-	ExitCode      int           `json:"exit_code"`
-	Duration      time.Duration `json:"duration_ns"`
-	PromptTokens  int           `json:"prompt_tokens"`
-	OutputTokens  int           `json:"output_tokens"`
-	DiffLines     int           `json:"diff_lines"`
-	TraceID       string        `json:"trace_id,omitempty"`
-	FailureReason string        `json:"failure_reason,omitempty"`
-	DiffExcerpt   string        `json:"diff_excerpt,omitempty"`
-	CreatedAt     time.Time     `json:"created_at"`
+	RunID             string        `json:"run_id"`
+	TaskID            string        `json:"task_id"`
+	CandidateID       string        `json:"candidate_id"`
+	Attempt           int           `json:"attempt"`
+	Passed            bool          `json:"passed"`
+	ExitCode          int           `json:"exit_code"`
+	Duration          time.Duration `json:"duration_ns"`
+	InferenceDuration time.Duration `json:"inference_duration_ns"`
+	GradeDuration     time.Duration `json:"grade_duration_ns"`
+	PromptTokens      int           `json:"prompt_tokens"`
+	OutputTokens      int           `json:"output_tokens"`
+	DiffLines         int           `json:"diff_lines"`
+	TraceID           string        `json:"trace_id,omitempty"`
+	FailureReason     string        `json:"failure_reason,omitempty"`
+	DiffExcerpt       string        `json:"diff_excerpt,omitempty"`
+	CreatedAt         time.Time     `json:"created_at"`
 }
 
 // CandidateSummary aggregates leaderboard stats for one candidate inside a run.
@@ -251,6 +253,8 @@ CREATE TABLE IF NOT EXISTS trials (
 	passed         INTEGER NOT NULL,
 	exit_code      INTEGER NOT NULL,
 	duration_ms    INTEGER NOT NULL,
+	inference_ms   INTEGER NOT NULL DEFAULT 0,
+	grade_ms       INTEGER NOT NULL DEFAULT 0,
 	prompt_tokens  INTEGER NOT NULL DEFAULT 0,
 	output_tokens  INTEGER NOT NULL DEFAULT 0,
 	diff_lines     INTEGER NOT NULL DEFAULT 0,
@@ -264,10 +268,71 @@ CREATE TABLE IF NOT EXISTS trials (
 CREATE INDEX IF NOT EXISTS idx_trials_run_id ON trials(run_id);
 CREATE INDEX IF NOT EXISTS idx_trials_run_cand ON trials(run_id, candidate_id);
 `
-	_, err := db.Exec(schema)
-	if err != nil {
+	if _, err := db.Exec(schema); err != nil {
 		return fmt.Errorf("migrate evals.db: %w", err)
 	}
+	return ensureTrialPhaseColumns(db)
+}
+
+func ensureTrialPhaseColumns(db *sql.DB) error {
+	// Serialize schema inspection + ALTER TABLE across concurrent ardent processes.
+	if _, err := db.Exec(`BEGIN IMMEDIATE`); err != nil {
+		return fmt.Errorf("begin trials schema migration: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = db.Exec(`ROLLBACK`)
+		}
+	}()
+
+	rows, err := db.Query(`PRAGMA table_info(trials)`)
+	if err != nil {
+		return fmt.Errorf("inspect trials schema: %w", err)
+	}
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			colType   string
+			notNull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan trials schema: %w", err)
+		}
+		cols[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("iterate trials schema: %w", err)
+	}
+	// Close cursor before issuing ALTER TABLE on the single-connection WAL pool.
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close trials schema cursor: %w", err)
+	}
+
+	for _, col := range []struct {
+		name string
+		ddl  string
+	}{
+		{name: "inference_ms", ddl: `ALTER TABLE trials ADD COLUMN inference_ms INTEGER NOT NULL DEFAULT 0`},
+		{name: "grade_ms", ddl: `ALTER TABLE trials ADD COLUMN grade_ms INTEGER NOT NULL DEFAULT 0`},
+	} {
+		if cols[col.name] {
+			continue
+		}
+		if _, err := db.Exec(col.ddl); err != nil {
+			return fmt.Errorf("add column %s to trials: %w", col.name, err)
+		}
+	}
+	if _, err := db.Exec(`COMMIT`); err != nil {
+		return fmt.Errorf("commit trials schema migration: %w", err)
+	}
+	committed = true
 	return nil
 }
 
@@ -321,15 +386,17 @@ func (s *Store) RecordTrial(tr TrialResult, extraSecrets ...string) error {
 	diffEx := truncateBytes(redact.ScrubText(tr.DiffExcerpt, extraSecrets...), MaxStoredExcerptBytes)
 
 	_, err := s.db.Exec(
-		`INSERT INTO trials (run_id, task_id, candidate_id, attempt, passed, exit_code, duration_ms, prompt_tokens, output_tokens, diff_lines, trace_id, failure_reason, diff_excerpt, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO trials (run_id, task_id, candidate_id, attempt, passed, exit_code, duration_ms, inference_ms, grade_ms, prompt_tokens, output_tokens, diff_lines, trace_id, failure_reason, diff_excerpt, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		tr.RunID,
 		tr.TaskID,
 		tr.CandidateID,
 		tr.Attempt,
 		passedInt,
 		tr.ExitCode,
-		tr.Duration.Milliseconds(),
+		durationMsNonNeg(tr.Duration),
+		durationMsNonNeg(tr.InferenceDuration),
+		durationMsNonNeg(tr.GradeDuration),
 		tr.PromptTokens,
 		tr.OutputTokens,
 		tr.DiffLines,
@@ -339,6 +406,14 @@ func (s *Store) RecordTrial(tr TrialResult, extraSecrets ...string) error {
 		tr.CreatedAt.UTC().Format(time.RFC3339Nano),
 	)
 	return err
+}
+
+func durationMsNonNeg(d time.Duration) int64 {
+	ms := d.Milliseconds()
+	if ms < 0 {
+		return 0
+	}
+	return ms
 }
 
 // GetRun returns metadata for a single run ID.
@@ -385,7 +460,7 @@ func (s *Store) ListRuns(limit int) ([]Run, error) {
 // ListTrials returns all trial records belonging to runID.
 func (s *Store) ListTrials(runID string) ([]TrialResult, error) {
 	rows, err := s.db.Query(
-		`SELECT run_id, task_id, candidate_id, attempt, passed, exit_code, duration_ms, prompt_tokens, output_tokens, diff_lines, trace_id, failure_reason, diff_excerpt, created_at
+		`SELECT run_id, task_id, candidate_id, attempt, passed, exit_code, duration_ms, inference_ms, grade_ms, prompt_tokens, output_tokens, diff_lines, trace_id, failure_reason, diff_excerpt, created_at
 		 FROM trials WHERE run_id = ? ORDER BY candidate_id, task_id, attempt`, runID,
 	)
 	if err != nil {
@@ -397,17 +472,19 @@ func (s *Store) ListTrials(runID string) ([]TrialResult, error) {
 	for rows.Next() {
 		var tr TrialResult
 		var passedInt int
-		var durMs int64
+		var durMs, infMs, gradeMs int64
 		var createdStr string
 		if err := rows.Scan(
 			&tr.RunID, &tr.TaskID, &tr.CandidateID, &tr.Attempt, &passedInt,
-			&tr.ExitCode, &durMs, &tr.PromptTokens, &tr.OutputTokens, &tr.DiffLines,
+			&tr.ExitCode, &durMs, &infMs, &gradeMs, &tr.PromptTokens, &tr.OutputTokens, &tr.DiffLines,
 			&tr.TraceID, &tr.FailureReason, &tr.DiffExcerpt, &createdStr,
 		); err != nil {
 			return nil, err
 		}
 		tr.Passed = passedInt != 0
 		tr.Duration = time.Duration(durMs) * time.Millisecond
+		tr.InferenceDuration = time.Duration(infMs) * time.Millisecond
+		tr.GradeDuration = time.Duration(gradeMs) * time.Millisecond
 		if ts, err := time.Parse(time.RFC3339Nano, createdStr); err == nil {
 			tr.CreatedAt = ts
 		}
@@ -435,12 +512,14 @@ func SummarizeTrials(trials []TrialResult) []CandidateSummary {
 		c int
 	}
 	type candAgg struct {
-		total      int
-		passed     int
-		durMsSum   float64
-		outTokens  int
-		diffSum    int
-		perTask    map[string]*taskCounts
+		total              int
+		passed             int
+		durMsSum           float64
+		inferenceMsSum     float64
+		inferenceOutTokens int
+		outTokens          int
+		diffSum            int
+		perTask            map[string]*taskCounts
 	}
 
 	byCand := make(map[string]*candAgg)
@@ -454,7 +533,12 @@ func SummarizeTrials(trials []TrialResult) []CandidateSummary {
 		if tr.Passed {
 			agg.passed++
 		}
-		agg.durMsSum += float64(tr.Duration.Milliseconds())
+		infMs := durationMsNonNeg(tr.InferenceDuration)
+		agg.durMsSum += float64(durationMsNonNeg(tr.Duration))
+		agg.inferenceMsSum += float64(infMs)
+		if infMs > 0 {
+			agg.inferenceOutTokens += tr.OutputTokens
+		}
 		agg.outTokens += tr.OutputTokens
 		agg.diffSum += tr.DiffLines
 
@@ -480,7 +564,9 @@ func SummarizeTrials(trials []TrialResult) []CandidateSummary {
 			passAt1 = passAt1Sum / float64(len(agg.perTask))
 		}
 		tps := 0.0
-		if agg.durMsSum > 0 && agg.outTokens > 0 {
+		if agg.inferenceMsSum > 0 && agg.inferenceOutTokens > 0 {
+			tps = float64(agg.inferenceOutTokens) / (agg.inferenceMsSum / 1000.0)
+		} else if agg.durMsSum > 0 && agg.outTokens > 0 {
 			tps = float64(agg.outTokens) / (agg.durMsSum / 1000.0)
 		}
 		out = append(out, CandidateSummary{

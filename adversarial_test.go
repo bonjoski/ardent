@@ -446,3 +446,52 @@ func FuzzParseSuite(f *testing.F) {
 		}
 	})
 }
+
+// UNIT-02 Adversarial Stress Test: N=8 concurrent CloneWorkspace calls from one snapshot
+// produce isolated writable directories without races or cross-contamination.
+func TestAdversarial_UNIT02_ConcurrentN8CloneWorkspaceIsolation(t *testing.T) {
+	repo := initAdversarialRepo(t)
+	sha, err := sandbox.ResolveCommitSHA(context.Background(), repo, "HEAD")
+	if err != nil {
+		t.Fatalf("ResolveCommitSHA: %v", err)
+	}
+	snapshotDir := filepath.Join(t.TempDir(), "snapshot")
+	if err := sandbox.ExportCleanCheckout(context.Background(), repo, sha, snapshotDir); err != nil {
+		t.Fatalf("ExportCleanCheckout: %v", err)
+	}
+	if err := grader.SanitizeWorkspaceInodes(snapshotDir); err != nil {
+		t.Fatalf("SanitizeWorkspaceInodes snapshot: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			dst := filepath.Join(t.TempDir(), fmt.Sprintf("clone-%d", idx))
+			if err := sandbox.CloneWorkspace(context.Background(), snapshotDir, dst); err != nil {
+				t.Errorf("clone %d failed: %v", idx, err)
+				return
+			}
+			if err := grader.SanitizeWorkspaceInodes(dst); err != nil {
+				t.Errorf("sanitize clone %d failed: %v", idx, err)
+				return
+			}
+			// Mutate clone independently and ensure snapshot remains untouched.
+			marker := fmt.Sprintf("package adv\n// worker %d\n", idx)
+			if err := os.WriteFile(filepath.Join(dst, "lib.go"), []byte(marker), 0o600); err != nil {
+				t.Errorf("mutate clone %d: %v", idx, err)
+				return
+			}
+			snapBytes, err := os.ReadFile(filepath.Join(snapshotDir, "lib.go"))
+			if err != nil {
+				t.Errorf("read snapshot: %v", err)
+				return
+			}
+			if strings.Contains(string(snapBytes), "worker") {
+				t.Errorf("CoW isolation violated: snapshot was mutated by clone %d", idx)
+			}
+		}(i)
+	}
+	wg.Wait()
+}
