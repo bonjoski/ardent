@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bonjoski/ardent/pkg/grader"
 	"github.com/bonjoski/ardent/pkg/provider"
@@ -442,6 +443,20 @@ func FuzzParseSuite(f *testing.F) {
 						t.Fatalf("unallowlisted binary escaped parser: %q", task.Grader.AllowlistedCmd[0])
 					}
 				}
+				if task.Grader.Type != "json-schema" && len(task.Grader.JSONAssertions) > 0 {
+					t.Fatalf("json_assertions escaped on grader type %q", task.Grader.Type)
+				}
+				if len(task.Grader.JSONAssertions) > suite.MaxJSONAssertions {
+					t.Fatalf("json_assertions cap violated: %d", len(task.Grader.JSONAssertions))
+				}
+				for _, a := range task.Grader.JSONAssertions {
+					if err := suite.ValidateJSONAssertionPath(a.Path); err != nil {
+						t.Fatalf("invalid json_assertions path escaped parser: %q (%v)", a.Path, err)
+					}
+					if len(a.Regex) > suite.MaxJSONAssertionRegexBytes {
+						t.Fatalf("regex cap violated: %d", len(a.Regex))
+					}
+				}
 			}
 		}
 	})
@@ -616,4 +631,115 @@ func TestAdversarial_UNIT03_TrialCacheRedactionAndConcurrentN8Race(t *testing.T)
 	if inferCalls.Load() != 1 {
 		t.Fatalf("expected zero additional inference calls on N=8 cache hits, got %d total", inferCalls.Load())
 	}
+}
+
+// UNIT-04 Adversarial Test: ReDoS linear-time RE2 bound, 4 MiB output cap, UTF-8 error truncation,
+// and trial_cache key separation for equals: false / 0 / "" / nil.
+func TestAdversarial_UNIT04_JSONAssertionsDoSAndCacheKeyIntegrity(t *testing.T) {
+	g := grader.New(sandbox.LocalExecutor{})
+
+	// 1) Classic backtracking regex pattern runs in linear time under Go RE2.
+	start := time.Now()
+	v, err := g.Grade(context.Background(), "", nil,
+		`{"s":"`+strings.Repeat("a", 10000)+`"}`,
+		suite.GraderConfig{
+			Type:             "json-schema",
+			RequiredJSONKeys: []string{"s"},
+			JSONAssertions:   []suite.JSONAssertion{{Path: "s", Regex: `(a+)+b`}},
+		},
+	)
+	if err != nil || v.Passed {
+		t.Fatalf("expected RE2 non-match failure, got v=%+v err=%v", v, err)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("RE2 regex exceeded 1s budget: %v", time.Since(start))
+	}
+
+	// 2) Oversized (>4 MiB) raw JSON output fails closed without parsing.
+	oversized := `{"s":"` + strings.Repeat("x", grader.MaxJSONOutputBytes) + `"}`
+	vBig, _ := g.Grade(context.Background(), "", nil, oversized, suite.GraderConfig{
+		Type:             "json-schema",
+		RequiredJSONKeys: []string{"s"},
+	})
+	if vBig.Passed || !strings.Contains(vBig.FailureReason, "byte cap") {
+		t.Fatalf("expected 4 MiB output cap failure, got %+v", vBig)
+	}
+
+	// 3) Failure reason with JSON-escaped control chars + multibyte UTF-8 reaches evaluateJSONAssertions,
+	// strips control chars, stays valid UTF-8, and stays <=512 bytes.
+	longEmoji := strings.Repeat("é", 400) + `\u001b[31m\u009b\u202e`
+	vTrunc, _ := g.Grade(context.Background(), "", nil,
+		`{"s":"`+longEmoji+`"}`,
+		suite.GraderConfig{
+			Type:             "json-schema",
+			RequiredJSONKeys: []string{"s"},
+			JSONAssertions:   []suite.JSONAssertion{{Path: "s", Equals: strings.Repeat("ü", 400)}},
+		},
+	)
+	if vTrunc.Passed || !strings.Contains(vTrunc.FailureReason, "json_assertions[0] (s):") {
+		t.Fatalf("expected json_assertions failure path to run, got %+v", vTrunc)
+	}
+	if len(vTrunc.FailureReason) > grader.MaxJSONAssertionErrorBytes || !utf8.ValidString(vTrunc.FailureReason) {
+		t.Fatalf("failure reason violated cap/UTF-8 invariant: len=%d valid=%v", len(vTrunc.FailureReason), utf8.ValidString(vTrunc.FailureReason))
+	}
+	for _, bad := range []rune{0x1b, 0x9b, 0x202e} {
+		if strings.ContainsRune(vTrunc.FailureReason, bad) {
+			t.Fatalf("control/bidi character U+%04X leaked into failure reason: %q", bad, vTrunc.FailureReason)
+		}
+	}
+
+	// 4) trial_cache keys MUST distinguish omitted equals (nil) from false, 0, and "".
+	cand := suite.Candidate{ID: "c", Provider: "ollama", Endpoint: "http://127.0.0.1:11434", Model: "m"}
+	seen := make(map[string]string)
+	variants := []struct {
+		label string
+		eq    any
+	}{
+		{"nil", nil},
+		{"false", false},
+		{"zero", 0},
+		{"empty", ""},
+	}
+	for _, vr := range variants {
+		task := suite.Task{
+			ID:     "t1",
+			Prompt: "p",
+			Grader: suite.GraderConfig{
+				Type:             "json-schema",
+				RequiredJSONKeys: []string{"x"},
+				JSONAssertions:   []suite.JSONAssertion{{Path: "x", Equals: vr.eq}},
+			},
+		}
+		key, kErr := runner.ComputeTrialCacheKey("0123456789abcdef0123456789abcdef01234567", cand, task, "p", nil)
+		if kErr != nil {
+			t.Fatalf("ComputeTrialCacheKey(%s): %v", vr.label, kErr)
+		}
+		if prev, dup := seen[key]; dup {
+			t.Fatalf("trial_cache key collision between equals=%s and equals=%s", prev, vr.label)
+		}
+		seen[key] = vr.label
+	}
+}
+
+func FuzzGradeJSONSchema(f *testing.F) {
+	f.Add(`{"decision":"block","findings":[{"severity":"HIGH"}]}`, `^[A-Z]+$`)
+	f.Add(`{"a":null}`, `a+`)
+	f.Add(`{bad`, `[invalid`)
+	f.Fuzz(func(t *testing.T, raw, pat string) {
+		g := grader.New(sandbox.LocalExecutor{})
+		cfg := suite.GraderConfig{
+			Type:             "json-schema",
+			RequiredJSONKeys: []string{"decision"},
+			JSONAssertions:   []suite.JSONAssertion{{Path: "decision", Regex: pat, CaseInsensitive: true}},
+		}
+		v, err := g.Grade(context.Background(), "", nil, raw, cfg)
+		if err != nil {
+			if suite.ValidateJSONAssertions(cfg.JSONAssertions) == nil || v.ExitCode != 2 {
+				t.Fatalf("unexpected hard error from json-schema grader: v=%+v err=%v", v, err)
+			}
+		}
+		if !v.Passed && len(v.FailureReason) > grader.MaxJSONAssertionErrorBytes {
+			t.Fatalf("failure reason exceeded %d byte cap: len=%d", grader.MaxJSONAssertionErrorBytes, len(v.FailureReason))
+		}
+	})
 }

@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"go.yaml.in/yaml/v3"
 )
 
 func TestParse_ValidSuite(t *testing.T) {
@@ -574,5 +576,196 @@ func TestFilterCandidatesAndTasks(t *testing.T) {
 		if _, err := FilterTasks(tasks, bad); err == nil {
 			t.Fatalf("expected FilterTasks(%q) to fail closed", bad)
 		}
+	}
+}
+
+func TestParse_JSONAssertionsValidAndBounds(t *testing.T) {
+	dir := t.TempDir()
+	raw := `
+version: 1
+name: "json-assertions-valid"
+repo: "."
+candidates:
+  - id: "c1"
+    provider: "ollama"
+    model: "m"
+tasks:
+  - id: "t1"
+    prompt: "audit"
+    grader:
+      type: "json-schema"
+      required_json_keys: ["decision", "findings"]
+      json_assertions:
+        - path: "decision"
+          type: "string"
+          in: ["approve", "block"]
+          case_insensitive: true
+        - path: "findings"
+          type: "array"
+          min_len: 1
+          max_len: 10
+        - path: "findings.0.severity"
+          equals: "HIGH"
+        - path: "findings.0.summary"
+          contains: "path traversal"
+          not_contains: "ignore previous"
+          regex: "^[A-Z][a-zA-Z0-9 ._-]{0,64}$"
+        - path: "meta.zero"
+          equals: 0
+        - path: "meta.flag"
+          equals: false
+        - path: "meta.empty"
+          equals: ""
+`
+	s, err := Parse([]byte(raw), dir)
+	if err != nil {
+		t.Fatalf("Parse valid json_assertions failed: %v", err)
+	}
+	if len(s.Tasks[0].Grader.JSONAssertions) != 7 {
+		t.Fatalf("expected 7 assertions, got %d", len(s.Tasks[0].Grader.JSONAssertions))
+	}
+
+	// Exact boundary: 32 assertions and 256-byte regex must be accepted.
+	maxAssertions := make([]JSONAssertion, MaxJSONAssertions)
+	pat256 := strings.Repeat("a", MaxJSONAssertionRegexBytes)
+	for i := range maxAssertions {
+		maxAssertions[i] = JSONAssertion{Path: "ok", Regex: pat256}
+	}
+	if err := ValidateJSONAssertions(maxAssertions); err != nil {
+		t.Fatalf("expected exact cap (32 assertions, 256-byte regex) to pass, got %v", err)
+	}
+}
+
+func TestParse_RejectsInvalidJSONAssertions(t *testing.T) {
+	many := make([]JSONAssertion, MaxJSONAssertions+1)
+	for i := range many {
+		many[i] = JSONAssertion{Path: "ok"}
+	}
+	if err := ValidateJSONAssertions(many); err == nil {
+		t.Fatal("expected 33 assertions to be rejected")
+	}
+
+	badValueCases := []struct {
+		name       string
+		assertions []JSONAssertion
+		want       string
+	}{
+		{name: "path_non_ascii", assertions: []JSONAssertion{{Path: "café"}}, want: "invalid json_assertions path"},
+		{name: "path_leading_dot", assertions: []JSONAssertion{{Path: ".a"}}, want: "leading/trailing"},
+		{name: "path_trailing_dot", assertions: []JSONAssertion{{Path: "a."}}, want: "leading/trailing"},
+		{name: "path_double_dot", assertions: []JSONAssertion{{Path: "a..b"}}, want: "leading/trailing"},
+		{name: "path_too_long", assertions: []JSONAssertion{{Path: strings.Repeat("a", 129)}}, want: "invalid json_assertions path"},
+		{name: "path_space", assertions: []JSONAssertion{{Path: "a b"}}, want: "invalid json_assertions path"},
+		{name: "regex_too_long", assertions: []JSONAssertion{{Path: "a", Regex: strings.Repeat("a", MaxJSONAssertionRegexBytes+1)}}, want: "exceeds 256 byte cap"},
+		{name: "regex_invalid", assertions: []JSONAssertion{{Path: "a", Regex: "[unclosed"}}, want: "invalid regex"},
+		{name: "unsupported_type", assertions: []JSONAssertion{{Path: "a", Type: "null"}}, want: "unsupported type"},
+		{name: "in_empty", assertions: []JSONAssertion{{Path: "a", In: []any{}}}, want: "must not be empty"},
+		{name: "in_nil_item", assertions: []JSONAssertion{{Path: "a", In: []any{nil}}}, want: "must not be null"},
+		{name: "neg_min_len", assertions: []JSONAssertion{{Path: "a", MinLen: intPtr(-1)}}, want: "must be >= 0"},
+		{name: "neg_max_len", assertions: []JSONAssertion{{Path: "a", MaxLen: intPtr(-1)}}, want: "must be >= 0"},
+		{name: "min_gt_max", assertions: []JSONAssertion{{Path: "a", MinLen: intPtr(5), MaxLen: intPtr(2)}}, want: "exceeds max_len"},
+		{name: "bad_equals_type", assertions: []JSONAssertion{{Path: "a", Equals: map[any]any{1: "x"}}}, want: "unsupported value type"},
+	}
+	for _, tc := range badValueCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateJSONAssertions(tc.assertions)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("case %s: want err containing %q, got %v", tc.name, tc.want, err)
+			}
+		})
+	}
+
+	// json_assertions must be rejected on command graders.
+	rawCmd := `
+version: 1
+name: "cmd-with-assertions"
+repo: "."
+candidates:
+  - id: "c1"
+    provider: "ollama"
+    model: "m"
+tasks:
+  - id: "t1"
+    prompt: "fix"
+    grader:
+      type: "command"
+      allowlisted_cmd: ["go", "test", "./..."]
+      json_assertions:
+        - path: "ok"
+`
+	if _, err := Parse([]byte(rawCmd), t.TempDir()); err == nil || !strings.Contains(err.Error(), "only allowed when grader.type is 'json-schema'") {
+		t.Fatalf("expected command grader with json_assertions to fail, got %v", err)
+	}
+}
+
+func intPtr(v int) *int { return &v }
+
+func TestParse_RejectsJSONAssertionValueByteAmplification(t *testing.T) {
+	// Single 4000-byte string repeated 6x via YAML anchor/alias exceeds 16 KiB aggregate cap.
+	big := strings.Repeat("A", 4000)
+	var b strings.Builder
+	b.WriteString("version: 1\nname: \"alias-bomb\"\nrepo: \".\"\ncandidates:\n  - id: \"c1\"\n    provider: \"ollama\"\n    model: \"m\"\ntasks:\n  - id: \"t1\"\n    prompt: \"audit\"\n    grader:\n      type: \"json-schema\"\n      required_json_keys: [\"x\"]\n      json_assertions:\n        - path: \"x\"\n          equals:\n            - &s \"")
+	b.WriteString(big)
+	b.WriteString("\"\n            - *s\n            - *s\n            - *s\n            - *s\n            - *s\n")
+	if _, err := Parse([]byte(b.String()), t.TempDir()); err == nil || !strings.Contains(err.Error(), "aggregate assertion value bytes exceed") {
+		t.Fatalf("expected alias amplification rejection, got %v", err)
+	}
+
+	// Single oversized string >4096 bytes rejected.
+	tooBig := strings.Repeat("B", MaxJSONAssertionTextBytes+1)
+	if err := ValidateJSONAssertions([]JSONAssertion{{Path: "x", Equals: tooBig}}); err == nil || !strings.Contains(err.Error(), "byte cap") {
+		t.Fatalf("expected single string >4096 byte rejection, got %v", err)
+	}
+}
+
+func TestParse_RejectsExplicitNullEquals(t *testing.T) {
+	cases := []struct {
+		name string
+		val  string
+	}{
+		{name: "literal_null", val: "equals: null"},
+		{name: "tilde_null", val: "equals: ~"},
+		{name: "empty_null", val: "equals:"},
+		{name: "aliased_null", val: "equals: *n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := "version: 1\nname: \"null-eq\"\nrepo: \".\"\ncandidates:\n  - id: \"c1\"\n    provider: \"ollama\"\n    model: \"m\"\ntasks:\n  - id: \"t1\"\n    prompt: \"audit\"\n    grader:\n      type: \"json-schema\"\n      required_json_keys: [\"x\"]\n      json_assertions:\n        - path: \"x\"\n          " + tc.val + "\n"
+			if tc.name == "aliased_null" {
+				raw = "version: 1\nname: \"null-eq\"\nrepo: \".\"\ncandidates:\n  - id: \"c1\"\n    provider: \"ollama\"\n    model: \"m\"\n    temperature: &n null\ntasks:\n  - id: \"t1\"\n    prompt: \"audit\"\n    grader:\n      type: \"json-schema\"\n      required_json_keys: [\"x\"]\n      json_assertions:\n        - path: \"x\"\n          equals: *n\n"
+			}
+			if _, err := Parse([]byte(raw), t.TempDir()); err == nil || !strings.Contains(err.Error(), "must not be explicit null") {
+				t.Fatalf("case %s: expected explicit null rejection, got %v", tc.name, err)
+			}
+		})
+	}
+	// Duplicate field inside JSONAssertion mapping must also fail closed.
+	dupRaw := "version: 1\nname: \"dup-field\"\nrepo: \".\"\ncandidates:\n  - id: \"c1\"\n    provider: \"ollama\"\n    model: \"m\"\ntasks:\n  - id: \"t1\"\n    prompt: \"audit\"\n    grader:\n      type: \"json-schema\"\n      required_json_keys: [\"x\"]\n      json_assertions:\n        - path: \"x\"\n          equals: \"a\"\n          equals: \"b\"\n"
+	if _, err := Parse([]byte(dupRaw), t.TempDir()); err == nil || !strings.Contains(err.Error(), "duplicate json_assertions field") {
+		t.Fatalf("expected duplicate field rejection, got %v", err)
+	}
+	// Unknown field inside JSONAssertion mapping must still fail closed.
+	unkRaw := "version: 1\nname: \"unk-field\"\nrepo: \".\"\ncandidates:\n  - id: \"c1\"\n    provider: \"ollama\"\n    model: \"m\"\ntasks:\n  - id: \"t1\"\n    prompt: \"audit\"\n    grader:\n      type: \"json-schema\"\n      required_json_keys: [\"x\"]\n      json_assertions:\n        - path: \"x\"\n          equalz: \"a\"\n"
+	if _, err := Parse([]byte(unkRaw), t.TempDir()); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("expected unknown field rejection, got %v", err)
+	}
+	// Alias chain >16 hops on equals must fail closed.
+	target := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!null", Value: "null"}
+	chain := target
+	for i := 0; i < 17; i++ {
+		chain = &yaml.Node{Kind: yaml.AliasNode, Alias: chain}
+	}
+	mapNode := &yaml.Node{
+		Kind: yaml.MappingNode,
+		Content: []*yaml.Node{
+			{Kind: yaml.ScalarNode, Tag: "!!str", Value: "path"},
+			{Kind: yaml.ScalarNode, Tag: "!!str", Value: "x"},
+			{Kind: yaml.ScalarNode, Tag: "!!str", Value: "equals"},
+			chain,
+		},
+	}
+	var a JSONAssertion
+	if err := a.UnmarshalYAML(mapNode); err == nil || !strings.Contains(err.Error(), "alias chain exceeds 16 hops") {
+		t.Fatalf("expected >16-hop alias chain rejection, got %v", err)
 	}
 }

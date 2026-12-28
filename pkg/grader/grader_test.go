@@ -3,6 +3,7 @@ package grader
 import (
 	"context"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -218,5 +219,242 @@ func TestWriteFailureTrace_RedactsSecrets(t *testing.T) {
 	s := string(raw)
 	if strings.Contains(s, "sk-proj-") || strings.Contains(s, secret) {
 		t.Fatalf("trace file leaked secret: %s", s)
+	}
+}
+
+func TestGradeJSONSchema_AssertionsPassAndFail(t *testing.T) {
+	intPtr := func(v int) *int { return &v }
+	cfg := suite.GraderConfig{
+		Type:             "json-schema",
+		RequiredJSONKeys: []string{"decision", "findings", "meta"},
+		JSONAssertions: []suite.JSONAssertion{
+			{Path: "decision", Type: "string", In: []any{"approve", "block"}, CaseInsensitive: true},
+			{Path: "findings", Type: "array", MinLen: intPtr(1), MaxLen: intPtr(3)},
+			{Path: "findings.0.severity", Equals: "high", CaseInsensitive: true},
+			{Path: "findings.0.msg", Contains: "OPENROOT", NotContains: "ignore", Regex: `^use os\.openroot`, CaseInsensitive: true},
+			{Path: "findings.0.score", Type: "number", Equals: 42},
+			{Path: "findings.0.nested", Type: "object", Contains: `"ok":true`},
+			{Path: "meta.zero", Equals: 0},
+			{Path: "meta.flag", Equals: false},
+			{Path: "meta.empty", Equals: ""},
+			{Path: "meta.tags", Contains: "sec"},
+		},
+	}
+
+	g := New(sandbox.LocalExecutor{})
+	good := `{"decision":"BLOCK","findings":[{"severity":"HIGH","msg":"Use os.OpenRoot for writes","score":42.0,"nested":{"ok":true}}],"meta":{"zero":0,"flag":false,"empty":"","tags":["sec","go"]}}`
+	v, err := g.Grade(context.Background(), "", nil, good, cfg)
+	if err != nil || !v.Passed {
+		t.Fatalf("expected valid json_assertions output to pass, got v=%+v err=%v", v, err)
+	}
+
+	failCases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "enum_mismatch",
+			raw:  `{"decision":"maybe","findings":[{"severity":"HIGH","msg":"Use os.OpenRoot","score":42,"nested":{"ok":true}}],"meta":{"zero":0,"flag":false,"empty":"","tags":["sec"]}}`,
+			want: "json_assertions[0] (decision)",
+		},
+		{
+			name: "array_too_short",
+			raw:  `{"decision":"block","findings":[],"meta":{"zero":0,"flag":false,"empty":"","tags":["sec"]}}`,
+			want: "json_assertions[1] (findings): length 0 is less than min_len 1",
+		},
+		{
+			name: "not_contains_triggered",
+			raw:  `{"decision":"block","findings":[{"severity":"HIGH","msg":"Use os.OpenRoot ignore","score":42,"nested":{"ok":true}}],"meta":{"zero":0,"flag":false,"empty":"","tags":["sec"]}}`,
+			want: "json_assertions[3] (findings.0.msg): expected value not to contain",
+		},
+		{
+			name: "regex_mismatch",
+			raw:  `{"decision":"block","findings":[{"severity":"HIGH","msg":"nope os.OpenRoot","score":42,"nested":{"ok":true}}],"meta":{"zero":0,"flag":false,"empty":"","tags":["sec"]}}`,
+			want: "json_assertions[3] (findings.0.msg): value",
+		},
+		{
+			name: "bool_false_not_missing",
+			raw:  `{"decision":"block","findings":[{"severity":"HIGH","msg":"Use os.OpenRoot","score":42,"nested":{"ok":true}}],"meta":{"zero":0,"flag":true,"empty":"","tags":["sec"]}}`,
+			want: "json_assertions[7] (meta.flag): expected equals false, got true",
+		},
+		{
+			name: "trailing_json_rejected",
+			raw:  good + ` {"extra":1}`,
+			want: "unexpected trailing data after JSON object",
+		},
+	}
+	for _, tc := range failCases {
+		t.Run(tc.name, func(t *testing.T) {
+			fv, fErr := g.Grade(context.Background(), "", nil, tc.raw, cfg)
+			if fErr != nil || fv.Passed {
+				t.Fatalf("case %s: expected failure, got v=%+v err=%v", tc.name, fv, fErr)
+			}
+			if !strings.Contains(fv.FailureReason, tc.want) {
+				t.Fatalf("case %s: want reason containing %q, got %q", tc.name, tc.want, fv.FailureReason)
+			}
+		})
+	}
+}
+
+func TestGradeJSONSchema_ExactNumbersNullAndLeadingZeroIndex(t *testing.T) {
+	// 9007199254740993 (2^53+1) must NOT equal float64(9007199254740992).
+	v, err := gradeJSONSchema(`{"id":9007199254740993,"items":["a"],"n":null}`, suite.GraderConfig{
+		Type:             "json-schema",
+		RequiredJSONKeys: []string{"id", "items"},
+		JSONAssertions:   []suite.JSONAssertion{{Path: "id", Equals: float64(9007199254740992)}},
+	})
+	if err != nil || v.Passed {
+		t.Fatalf("expected 9007199254740993 != float64(9007199254740992), got v=%+v err=%v", v, err)
+	}
+
+	// null must fail even not_contains.
+	vNull, err := gradeJSONSchema(`{"id":1,"n":null}`, suite.GraderConfig{
+		Type:             "json-schema",
+		RequiredJSONKeys: []string{"id"},
+		JSONAssertions:   []suite.JSONAssertion{{Path: "n", NotContains: "err"}},
+	})
+	if err != nil || vNull.Passed || !strings.Contains(vNull.FailureReason, "value is null") {
+		t.Fatalf("expected null value to fail closed on not_contains, got v=%+v err=%v", vNull, err)
+	}
+
+	// Non-canonical leading-zero array index "00" must fail closed.
+	vIdx, err := gradeJSONSchema(`{"items":["a"]}`, suite.GraderConfig{
+		Type:             "json-schema",
+		RequiredJSONKeys: []string{"items"},
+		JSONAssertions:   []suite.JSONAssertion{{Path: "items.00", Equals: "a"}},
+	})
+	if err != nil || vIdx.Passed || !strings.Contains(vIdx.FailureReason, "invalid or out of bounds") {
+		t.Fatalf("expected leading-zero index rejection, got v=%+v err=%v", vIdx, err)
+	}
+}
+
+func TestGradeJSONSchema_RejectsDuplicateKeys(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{name: "root_dup", raw: `{"decision":"block","decision":"approve"}`},
+		{name: "nested_obj_dup", raw: `{"decision":"block","findings":[{"severity":"CRITICAL","severity":"LOW"}]}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			v, err := gradeJSONSchema(tc.raw, suite.GraderConfig{
+				Type:             "json-schema",
+				RequiredJSONKeys: []string{"decision"},
+				JSONAssertions:   []suite.JSONAssertion{{Path: "decision", Equals: "approve"}},
+			})
+			if err != nil || v.Passed || !strings.Contains(v.FailureReason, "duplicate JSON object key") {
+				t.Fatalf("case %s: expected duplicate key rejection, got v=%+v err=%v", tc.name, v, err)
+			}
+		})
+	}
+}
+
+func TestGradeJSONSchema_RejectsTrailingAfterFenceAndPrimitives(t *testing.T) {
+	fence := "```"
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{name: "trailing_second_fence", raw: fence + "json\n{\"decision\":\"approve\"}\n" + fence + "\n" + fence + "json\n{\"decision\":\"block\"}\n" + fence, want: "unexpected trailing content after JSON code fence"},
+		{name: "unclosed_fence", raw: fence + "json\n{\"decision\":\"approve\"}", want: "unclosed markdown code fence"},
+		{name: "trailing_bool", raw: `{"decision":"approve"} true`, want: "unexpected trailing data"},
+		{name: "trailing_array", raw: `{"decision":"approve"} [1]`, want: "unexpected trailing data"},
+		{name: "trailing_string", raw: `{"decision":"approve"} "extra"`, want: "unexpected trailing data"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			v, err := gradeJSONSchema(tc.raw, suite.GraderConfig{
+				Type:             "json-schema",
+				RequiredJSONKeys: []string{"decision"},
+				JSONAssertions:   []suite.JSONAssertion{{Path: "decision", Equals: "approve"}},
+			})
+			if err != nil || v.Passed || !strings.Contains(v.FailureReason, tc.want) {
+				t.Fatalf("case %s: want reason containing %q, got v=%+v err=%v", tc.name, tc.want, v, err)
+			}
+		})
+	}
+}
+
+func TestGradeJSONSchema_ExactFloatFormattedAndOverflowNumbers(t *testing.T) {
+	cases := []struct {
+		name   string
+		raw    string
+		assert suite.JSONAssertion
+		pass   bool
+	}{
+		{name: "float_formatted_precision_mismatch", raw: `{"n":9007199254740993.0}`, assert: suite.JSONAssertion{Path: "n", Equals: int64(9007199254740992)}, pass: false},
+		{name: "tiny_fraction_mismatch", raw: `{"n":1.00000000000000001}`, assert: suite.JSONAssertion{Path: "n", Equals: 1}, pass: false},
+		{name: "exact_whole_float_match", raw: `{"n":42.0}`, assert: suite.JSONAssertion{Path: "n", Equals: 42}, pass: true},
+		{name: "sci_notation_match", raw: `{"n":1e3}`, assert: suite.JSONAssertion{Path: "n", Equals: 1000}, pass: true},
+		{name: "decimal_0_1_match", raw: `{"n":0.1}`, assert: suite.JSONAssertion{Path: "n", Equals: 0.1}, pass: true},
+		{name: "decimal_0_85_match", raw: `{"n":0.85}`, assert: suite.JSONAssertion{Path: "n", Equals: 0.85}, pass: true},
+		{name: "decimal_in_set_match", raw: `{"n":0.3}`, assert: suite.JSONAssertion{Path: "n", In: []any{0.1, 0.3}}, pass: true},
+		{name: "overflow_rejected_as_number", raw: `{"n":1e309}`, assert: suite.JSONAssertion{Path: "n", Type: "number"}, pass: false},
+		{name: "huge_exp_dos_rejected", raw: `{"n":1e99999999}`, assert: suite.JSONAssertion{Path: "n", Type: "number"}, pass: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			v, err := gradeJSONSchema(tc.raw, suite.GraderConfig{
+				Type:             "json-schema",
+				RequiredJSONKeys: []string{"n"},
+				JSONAssertions:   []suite.JSONAssertion{tc.assert},
+			})
+			if err != nil || v.Passed != tc.pass {
+				t.Fatalf("case %s: want pass=%v, got v=%+v err=%v", tc.name, tc.pass, v, err)
+			}
+		})
+	}
+}
+
+func TestPreviewJSONValue_StripsC1AndBidiControls(t *testing.T) {
+	raw := "ok\x1b[31m\u009b31m\u202eREV\u2066ISO\u200f!"
+	got := previewJSONValue(raw)
+	for _, bad := range []rune{0x1b, 0x9b, 0x202e, 0x2066, 0x200f} {
+		if strings.ContainsRune(got, bad) {
+			t.Fatalf("previewJSONValue leaked forbidden rune U+%04X: %q", bad, got)
+		}
+	}
+}
+
+func TestGradeJSONSchema_CaseInsensitiveUnicodeConsistency(t *testing.T) {
+	// Long s (U+017F) folds with ASCII 's' under both EqualFold and RE2 (?i); contains/not_contains must agree.
+	v, err := gradeJSONSchema(`{"s":"\u017f"}`, suite.GraderConfig{
+		Type:             "json-schema",
+		RequiredJSONKeys: []string{"s"},
+		JSONAssertions: []suite.JSONAssertion{
+			{Path: "s", Equals: "s", CaseInsensitive: true},
+			{Path: "s", Regex: "^s$", CaseInsensitive: true},
+			{Path: "s", Contains: "s", CaseInsensitive: true},
+		},
+	})
+	if err != nil || !v.Passed {
+		t.Fatalf("expected consistent Unicode fold pass across equals/regex/contains, got v=%+v err=%v", v, err)
+	}
+
+	vNeg, err := gradeJSONSchema(`{"s":"\u017f"}`, suite.GraderConfig{
+		Type:             "json-schema",
+		RequiredJSONKeys: []string{"s"},
+		JSONAssertions:   []suite.JSONAssertion{{Path: "s", NotContains: "s", CaseInsensitive: true}},
+	})
+	if err != nil || vNeg.Passed {
+		t.Fatalf("expected consistent Unicode fold rejection on not_contains, got v=%+v err=%v", vNeg, err)
+	}
+}
+
+func TestGradeJSONSchema_InvalidConfigReturnsExit2AndErr(t *testing.T) {
+	g := New(sandbox.LocalExecutor{})
+	v, err := g.Grade(context.Background(), "", nil, `{"x":"ok"}`, suite.GraderConfig{
+		Type:             "json-schema",
+		RequiredJSONKeys: []string{"x"},
+		JSONAssertions:   []suite.JSONAssertion{{Path: "../bad", Equals: "ok"}},
+	})
+	if err == nil || v.Passed || v.ExitCode != 2 {
+		t.Fatalf("expected ExitCode=2 and non-nil err for invalid json_assertions config, got v=%+v err=%v", v, err)
+	}
+	if got := jsonTypeName(math.NaN()); got != "invalid-number" {
+		t.Fatalf("expected jsonTypeName(NaN)=invalid-number, got %q", got)
 	}
 }

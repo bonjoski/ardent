@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/netip"
 	"net/url"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -38,18 +40,33 @@ const (
 	MaxAttempts = 50
 	// MaxCandidateTokens caps per-candidate max_tokens / num_predict.
 	MaxCandidateTokens = 32768
+	// MaxJSONAssertions caps deterministic json_assertions entries per task.
+	MaxJSONAssertions = 32
+	// MaxJSONAssertionRegexBytes caps each json_assertions regex pattern (Go RE2).
+	MaxJSONAssertionRegexBytes = 256
+	// MaxJSONAssertionInItems caps enum members inside an assertion `in` list.
+	MaxJSONAssertionInItems = 64
+	// MaxJSONAssertionTextBytes caps contains/not_contains needle and individual assertion string/key bytes.
+	MaxJSONAssertionTextBytes = 4096
+	// MaxJSONAssertionValueDepth caps recursive nesting inside equals/in values.
+	MaxJSONAssertionValueDepth = 16
+	// MaxJSONAssertionValueNodes caps total nested elements inside equals/in values.
+	MaxJSONAssertionValueNodes = 256
+	// MaxJSONAssertionValueBytes caps aggregate string/key bytes inside equals/in values (mitigates YAML alias amplification).
+	MaxJSONAssertionValueBytes = 16 * 1024
 
 	DefaultOllamaEndpoint = "http://127.0.0.1:11434"
 	DefaultMLXEndpoint    = "http://127.0.0.1:8080"
 )
 
 var (
-	idRe           = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
-	suiteNameRe    = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
-	gitRefRe       = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._/^~-]{0,127}$`)
-	locksmithKeyRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
-	bareBinRe      = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
-	keepAliveRe    = regexp.MustCompile(`^(?:0|-1|[0-9]{1,5}(?:s|m|h))$`)
+	idRe                = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+	suiteNameRe         = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
+	gitRefRe            = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._/^~-]{0,127}$`)
+	locksmithKeyRe      = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
+	bareBinRe           = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+	keepAliveRe         = regexp.MustCompile(`^(?:0|-1|[0-9]{1,5}(?:s|m|h))$`)
+	jsonAssertionPathRe = regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,128}$`)
 
 	// AllowedGraderBinaries is a strict default-deny allowlist of canonical test/lint runners.
 	// Shell interpreters (sh, bash, zsh, env, etc.) and arbitrary command runners (make, bare node) are forbidden.
@@ -197,12 +214,28 @@ type Task struct {
 
 // GraderConfig defines how candidate outputs are deterministically graded.
 type GraderConfig struct {
-	Type             string   `yaml:"type" json:"type"`
-	AllowlistedCmd   []string `yaml:"allowlisted_cmd,omitempty" json:"allowlisted_cmd,omitempty"`
-	MaxDiffLines     int      `yaml:"max_diff_lines,omitempty" json:"max_diff_lines,omitempty"`
-	AllowTestEdits   bool     `yaml:"allow_test_edits,omitempty" json:"allow_test_edits,omitempty"`
-	AllowedPaths     []string `yaml:"allowed_paths,omitempty" json:"allowed_paths,omitempty"`
-	RequiredJSONKeys []string `yaml:"required_json_keys,omitempty" json:"required_json_keys,omitempty"`
+	Type             string          `yaml:"type" json:"type"`
+	AllowlistedCmd   []string        `yaml:"allowlisted_cmd,omitempty" json:"allowlisted_cmd,omitempty"`
+	MaxDiffLines     int             `yaml:"max_diff_lines,omitempty" json:"max_diff_lines,omitempty"`
+	AllowTestEdits   bool            `yaml:"allow_test_edits,omitempty" json:"allow_test_edits,omitempty"`
+	AllowedPaths     []string        `yaml:"allowed_paths,omitempty" json:"allowed_paths,omitempty"`
+	RequiredJSONKeys []string        `yaml:"required_json_keys,omitempty" json:"required_json_keys,omitempty"`
+	JSONAssertions   []JSONAssertion `yaml:"json_assertions,omitempty" json:"json_assertions,omitempty"`
+}
+
+// JSONAssertion defines one deterministic semantic assertion over decoded JSON output.
+// Equals intentionally omits json omitempty so false, 0, and "" stay distinct in trial_cache keys.
+type JSONAssertion struct {
+	Path            string `yaml:"path" json:"path"`
+	Type            string `yaml:"type,omitempty" json:"type,omitempty"`
+	Equals          any    `yaml:"equals,omitempty" json:"equals"`
+	In              []any  `yaml:"in,omitempty" json:"in,omitempty"`
+	Contains        string `yaml:"contains,omitempty" json:"contains,omitempty"`
+	NotContains     string `yaml:"not_contains,omitempty" json:"not_contains,omitempty"`
+	Regex           string `yaml:"regex,omitempty" json:"regex,omitempty"`
+	MinLen          *int   `yaml:"min_len,omitempty" json:"min_len,omitempty"`
+	MaxLen          *int   `yaml:"max_len,omitempty" json:"max_len,omitempty"`
+	CaseInsensitive bool   `yaml:"case_insensitive,omitempty" json:"case_insensitive,omitempty"`
 }
 
 // LoadFile reads, parses (strict known fields), and validates an eval.yaml file.
@@ -546,6 +579,9 @@ func validateGrader(taskID string, g *GraderConfig) error {
 
 	switch g.Type {
 	case "command":
+		if len(g.JSONAssertions) > 0 {
+			return fmt.Errorf("%w: task %q json_assertions is only allowed when grader.type is 'json-schema'", ErrValidation, taskID)
+		}
 		if err := ValidateGraderCommand(g.AllowlistedCmd); err != nil {
 			return fmt.Errorf("%w: task %q grader: %v", ErrValidation, taskID, err)
 		}
@@ -558,10 +594,200 @@ func validateGrader(taskID string, g *GraderConfig) error {
 				return fmt.Errorf("%w: task %q invalid required_json_keys entry %q", ErrValidation, taskID, k)
 			}
 		}
+		if err := ValidateJSONAssertions(g.JSONAssertions); err != nil {
+			return fmt.Errorf("%w: task %q %v", ErrValidation, taskID, err)
+		}
 	default:
 		return fmt.Errorf("%w: task %q unsupported grader type %q (allowed: command, json-schema)", ErrValidation, taskID, g.Type)
 	}
 	return nil
+}
+
+// UnmarshalYAML strictly enforces known fields, rejects duplicate keys, and forbids explicit equals: null.
+func (a *JSONAssertion) UnmarshalYAML(value *yaml.Node) error {
+	if value.Kind != yaml.MappingNode {
+		return fmt.Errorf("json_assertions entry must be a mapping")
+	}
+	allowed := map[string]bool{
+		"path":             true,
+		"type":             true,
+		"equals":           true,
+		"in":               true,
+		"contains":         true,
+		"not_contains":     true,
+		"regex":            true,
+		"min_len":          true,
+		"max_len":          true,
+		"case_insensitive": true,
+	}
+	seen := make(map[string]bool, len(value.Content)/2)
+	for i := 0; i+1 < len(value.Content); i += 2 {
+		kNode, vNode := value.Content[i], value.Content[i+1]
+		if kNode.Kind != yaml.ScalarNode || kNode.Tag != "!!str" {
+			return fmt.Errorf("json_assertions key must be a string")
+		}
+		key := kNode.Value
+		if !allowed[key] {
+			return fmt.Errorf("field %s not found in type suite.JSONAssertion", key)
+		}
+		if seen[key] {
+			return fmt.Errorf("duplicate json_assertions field %q", key)
+		}
+		seen[key] = true
+		if key == "equals" {
+			target := vNode
+			for hops := 0; target != nil && target.Kind == yaml.AliasNode && target.Alias != nil && hops < 16; hops++ {
+				target = target.Alias
+			}
+			if target != nil && target.Kind == yaml.AliasNode {
+				return fmt.Errorf("json_assertions equals alias chain exceeds 16 hops")
+			}
+			if target != nil && target.Kind == yaml.ScalarNode && target.Tag == "!!null" {
+				return fmt.Errorf("json_assertions equals must not be explicit null")
+			}
+		}
+	}
+	type rawJSONAssertion JSONAssertion
+	var raw rawJSONAssertion
+	if err := value.Decode(&raw); err != nil {
+		return err
+	}
+	*a = JSONAssertion(raw)
+	return nil
+}
+
+// ValidateJSONAssertionPath validates a dot-separated ASCII JSON assertion path.
+func ValidateJSONAssertionPath(p string) error {
+	if !jsonAssertionPathRe.MatchString(p) {
+		return fmt.Errorf("invalid json_assertions path %q (must match ^[a-zA-Z0-9_.-]{1,128}$)", p)
+	}
+	if strings.HasPrefix(p, ".") || strings.HasSuffix(p, ".") || strings.Contains(p, "..") {
+		return fmt.Errorf("invalid json_assertions path %q (leading/trailing '.' or '..' forbidden)", p)
+	}
+	return nil
+}
+
+// ValidateJSONAssertions enforces fail-closed bounds, ASCII path allowlist, and Go RE2 compilation.
+func ValidateJSONAssertions(assertions []JSONAssertion) error {
+	if len(assertions) > MaxJSONAssertions {
+		return fmt.Errorf("json_assertions count %d exceeds cap %d", len(assertions), MaxJSONAssertions)
+	}
+	for i, a := range assertions {
+		if err := ValidateJSONAssertionPath(a.Path); err != nil {
+			return fmt.Errorf("json_assertions[%d]: %v", i, err)
+		}
+		switch a.Type {
+		case "", "string", "number", "boolean", "array", "object":
+		default:
+			return fmt.Errorf("json_assertions[%d] (%s): unsupported type %q", i, a.Path, a.Type)
+		}
+		if a.Equals != nil {
+			nodes, totalBytes := 0, 0
+			if err := validateJSONAssertionValue(a.Equals, 0, &nodes, &totalBytes); err != nil {
+				return fmt.Errorf("json_assertions[%d] (%s): invalid equals value: %v", i, a.Path, err)
+			}
+		}
+		if a.In != nil {
+			if len(a.In) == 0 {
+				return fmt.Errorf("json_assertions[%d] (%s): in list must not be empty", i, a.Path)
+			}
+			if len(a.In) > MaxJSONAssertionInItems {
+				return fmt.Errorf("json_assertions[%d] (%s): in list length %d exceeds cap %d", i, a.Path, len(a.In), MaxJSONAssertionInItems)
+			}
+			nodes, totalBytes := 0, 0
+			for j, item := range a.In {
+				if item == nil {
+					return fmt.Errorf("json_assertions[%d] (%s): in[%d] must not be null", i, a.Path, j)
+				}
+				if err := validateJSONAssertionValue(item, 0, &nodes, &totalBytes); err != nil {
+					return fmt.Errorf("json_assertions[%d] (%s): invalid in[%d]: %v", i, a.Path, j, err)
+				}
+			}
+		}
+		if len(a.Contains) > MaxJSONAssertionTextBytes {
+			return fmt.Errorf("json_assertions[%d] (%s): contains exceeds %d byte cap", i, a.Path, MaxJSONAssertionTextBytes)
+		}
+		if len(a.NotContains) > MaxJSONAssertionTextBytes {
+			return fmt.Errorf("json_assertions[%d] (%s): not_contains exceeds %d byte cap", i, a.Path, MaxJSONAssertionTextBytes)
+		}
+		if a.Regex != "" {
+			if len(a.Regex) > MaxJSONAssertionRegexBytes {
+				return fmt.Errorf("json_assertions[%d] (%s): regex length %d exceeds %d byte cap", i, a.Path, len(a.Regex), MaxJSONAssertionRegexBytes)
+			}
+			if _, err := regexp.Compile(a.Regex); err != nil {
+				return fmt.Errorf("json_assertions[%d] (%s): invalid regex: %v", i, a.Path, err)
+			}
+			if a.CaseInsensitive {
+				if _, err := regexp.Compile("(?i)" + a.Regex); err != nil {
+					return fmt.Errorf("json_assertions[%d] (%s): invalid case-insensitive regex: %v", i, a.Path, err)
+				}
+			}
+		}
+		if a.MinLen != nil && *a.MinLen < 0 {
+			return fmt.Errorf("json_assertions[%d] (%s): min_len=%d must be >= 0", i, a.Path, *a.MinLen)
+		}
+		if a.MaxLen != nil && *a.MaxLen < 0 {
+			return fmt.Errorf("json_assertions[%d] (%s): max_len=%d must be >= 0", i, a.Path, *a.MaxLen)
+		}
+		if a.MinLen != nil && a.MaxLen != nil && *a.MinLen > *a.MaxLen {
+			return fmt.Errorf("json_assertions[%d] (%s): min_len=%d exceeds max_len=%d", i, a.Path, *a.MinLen, *a.MaxLen)
+		}
+	}
+	return nil
+}
+
+func validateJSONAssertionValue(v any, depth int, nodes, totalBytes *int) error {
+	if depth > MaxJSONAssertionValueDepth {
+		return fmt.Errorf("value nesting exceeds %d", MaxJSONAssertionValueDepth)
+	}
+	*nodes++
+	if *nodes > MaxJSONAssertionValueNodes {
+		return fmt.Errorf("value node count exceeds %d", MaxJSONAssertionValueNodes)
+	}
+	switch x := v.(type) {
+	case nil, bool, int, int64, uint64:
+		return nil
+	case string:
+		if len(x) > MaxJSONAssertionTextBytes {
+			return fmt.Errorf("string length %d exceeds %d byte cap", len(x), MaxJSONAssertionTextBytes)
+		}
+		*totalBytes += len(x)
+		if *totalBytes > MaxJSONAssertionValueBytes {
+			return fmt.Errorf("aggregate assertion value bytes exceed %d byte cap", MaxJSONAssertionValueBytes)
+		}
+		return nil
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			return errors.New("non-finite float is forbidden")
+		}
+		return nil
+	case []any:
+		for _, elem := range x {
+			if err := validateJSONAssertionValue(elem, depth+1, nodes, totalBytes); err != nil {
+				return err
+			}
+		}
+		return nil
+	case map[string]any:
+		for k, elem := range x {
+			if hasControlChars(k) {
+				return fmt.Errorf("object key %q contains control characters", k)
+			}
+			if len(k) > MaxJSONAssertionTextBytes {
+				return fmt.Errorf("object key length %d exceeds %d byte cap", len(k), MaxJSONAssertionTextBytes)
+			}
+			*totalBytes += len(k)
+			if *totalBytes > MaxJSONAssertionValueBytes {
+				return fmt.Errorf("aggregate assertion value bytes exceed %d byte cap", MaxJSONAssertionValueBytes)
+			}
+			if err := validateJSONAssertionValue(elem, depth+1, nodes, totalBytes); err != nil {
+				return err
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported value type %T", v)
+	}
 }
 
 type flagPolicy struct {
@@ -915,7 +1141,11 @@ func IsSensitiveRepoPath(p string) bool {
 
 func hasControlChars(s string) bool {
 	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsControl(r) {
+			return true
+		}
+		switch r {
+		case 0x061C, 0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066, 0x2067, 0x2068, 0x2069:
 			return true
 		}
 	}
