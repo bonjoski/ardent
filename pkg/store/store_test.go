@@ -285,3 +285,106 @@ VALUES ('ar-legacy', 't1', 'legacy-cand', 1, 1, 0, 2000, 100, '2026-12-16T00:00:
 		t.Fatalf("mixed TokensPerSec = %+v, want 1000.0", mixedSum)
 	}
 }
+
+func TestStore_TrialCacheCRUDStatsClearAndRedaction(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "ardent")
+	dbPath := filepath.Join(dir, "evals.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	// Empty stats.
+	emptyStats, err := st.TrialCacheStats()
+	if err != nil {
+		t.Fatalf("TrialCacheStats empty: %v", err)
+	}
+	if emptyStats.Entries != 0 || emptyStats.ApproxBytes != 0 || emptyStats.OldestAt != "" || emptyStats.NewestAt != "" {
+		t.Fatalf("unexpected empty stats: %+v", emptyStats)
+	}
+
+	customSecret := "cache-secret-token-xyz-12345"
+	t1 := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 12, 28, 10, 0, 0, 100_000_000, time.UTC)
+
+	if err := st.PutTrialCache(TrialCacheEntry{
+		CacheKey:      strings.Repeat("a", 64),
+		CandidateID:   "c1",
+		TaskID:        "t1",
+		CommitSHA:     strings.Repeat("1", 40),
+		Passed:        false,
+		ExitCode:      1,
+		PromptTokens:  40,
+		OutputTokens:  120,
+		DiffLines:     5,
+		FailureReason: "leaked " + ("sk-" + "proj-" + "abcdefghijklmnopqrstuvwxyz123456") + " and " + customSecret,
+		DiffExcerpt:   "diff token " + customSecret,
+		CreatedAt:     t1,
+	}, customSecret); err != nil {
+		t.Fatalf("PutTrialCache 1: %v", err)
+	}
+	if err := st.PutTrialCache(TrialCacheEntry{
+		CacheKey:     strings.Repeat("b", 64),
+		CandidateID:  "c1",
+		TaskID:       "t2",
+		CommitSHA:    strings.Repeat("1", 40),
+		Passed:       true,
+		ExitCode:     0,
+		PromptTokens: 25,
+		OutputTokens: 60,
+		CreatedAt:    t2,
+	}); err != nil {
+		t.Fatalf("PutTrialCache 2: %v", err)
+	}
+
+	got, hit, err := st.GetTrialCache(strings.Repeat("a", 64))
+	if err != nil || !hit {
+		t.Fatalf("GetTrialCache hit failed: hit=%v err=%v", hit, err)
+	}
+	if got.Passed || got.ExitCode != 1 || got.PromptTokens != 40 || got.OutputTokens != 120 || got.DiffLines != 5 {
+		t.Fatalf("unexpected cached entry: %+v", got)
+	}
+	if strings.Contains(got.FailureReason, "sk-proj-") || strings.Contains(got.FailureReason, customSecret) || strings.Contains(got.DiffExcerpt, customSecret) {
+		t.Fatalf("secret leaked into trial_cache: reason=%q diff=%q", got.FailureReason, got.DiffExcerpt)
+	}
+	if _, missHit, err := st.GetTrialCache(strings.Repeat("f", 64)); err != nil || missHit {
+		t.Fatalf("expected cache miss, got hit=%v err=%v", missHit, err)
+	}
+
+	stats, err := st.TrialCacheStats()
+	if err != nil {
+		t.Fatalf("TrialCacheStats: %v", err)
+	}
+	if stats.Entries != 2 || stats.ApproxBytes <= 0 || stats.OldestAt == "" || stats.NewestAt == "" || stats.OldestAt >= stats.NewestAt {
+		t.Fatalf("unexpected populated stats: %+v", stats)
+	}
+
+	// Cached-only trials must report TokensPerSec=0 rather than inflating via tiny Duration.
+	cachedOnly := SummarizeTrials([]TrialResult{
+		{CandidateID: "c1", TaskID: "t1", Passed: true, Cached: true, Duration: time.Millisecond, InferenceDuration: 0, OutputTokens: 500},
+	})
+	if len(cachedOnly) != 1 || cachedOnly[0].TokensPerSec != 0 {
+		t.Fatalf("cached-only TokensPerSec must be 0, got %+v", cachedOnly)
+	}
+	// Mixed cached + live trials must only use live inference_ms and live output tokens.
+	mixedCached := SummarizeTrials([]TrialResult{
+		{CandidateID: "c1", TaskID: "t1", Passed: true, Cached: true, Duration: time.Millisecond, InferenceDuration: 0, OutputTokens: 900},
+		{CandidateID: "c1", TaskID: "t2", Passed: true, Cached: false, Duration: time.Second, InferenceDuration: 500 * time.Millisecond, OutputTokens: 100},
+	})
+	if len(mixedCached) != 1 || math.Abs(mixedCached[0].TokensPerSec-200.0) > 1e-6 {
+		t.Fatalf("mixed cached+live TokensPerSec = %+v, want 200.0", mixedCached)
+	}
+
+	cleared, err := st.ClearTrialCache()
+	if err != nil || cleared != 2 {
+		t.Fatalf("ClearTrialCache = (%d, %v), want (2, nil)", cleared, err)
+	}
+	afterClear, err := st.TrialCacheStats()
+	if err != nil {
+		t.Fatalf("TrialCacheStats after clear: %v", err)
+	}
+	if afterClear.Entries != 0 || afterClear.ApproxBytes != 0 {
+		t.Fatalf("expected empty stats after clear, got %+v", afterClear)
+	}
+}

@@ -529,3 +529,50 @@ func TestParse_RejectsInvalidCandidateThroughputFields(t *testing.T) {
 		})
 	}
 }
+
+func TestFilterCandidatesAndTasks(t *testing.T) {
+	cands := []Candidate{
+		{ID: "gemma4-e4b"},
+		{ID: "qwen25-32b"},
+		{ID: "gemma4-27b"},
+	}
+	tasks := []Task{
+		{ID: "lint-01"},
+		{ID: "sec-01"},
+		{ID: "sec-02"},
+	}
+
+	gotCands, err := FilterCandidates(cands, "qwen*, gemma4-e*")
+	if err != nil {
+		t.Fatalf("FilterCandidates failed: %v", err)
+	}
+	// Must preserve original suite declaration order and deduplicate overlapping globs.
+	if len(gotCands) != 2 || gotCands[0].ID != "gemma4-e4b" || gotCands[1].ID != "qwen25-32b" {
+		t.Fatalf("unexpected filtered candidates: %+v", gotCands)
+	}
+
+	gotDedup, err := FilterCandidates(cands, "gemma*, *e4b")
+	if err != nil {
+		t.Fatalf("FilterCandidates dedup failed: %v", err)
+	}
+	if len(gotDedup) != 2 || gotDedup[0].ID != "gemma4-e4b" || gotDedup[1].ID != "gemma4-27b" {
+		t.Fatalf("expected deduplicated ordered candidates, got %+v", gotDedup)
+	}
+
+	gotTasks, err := FilterTasks(tasks, "sec-*")
+	if err != nil {
+		t.Fatalf("FilterTasks failed: %v", err)
+	}
+	if len(gotTasks) != 2 || gotTasks[0].ID != "sec-01" || gotTasks[1].ID != "sec-02" {
+		t.Fatalf("unexpected filtered tasks: %+v", gotTasks)
+	}
+
+	for _, bad := range []string{"", "   ", "gemma*,", ",gemma*", "[unclosed", "a/b", "no-match-*"} {
+		if _, err := FilterCandidates(cands, bad); err == nil {
+			t.Fatalf("expected FilterCandidates(%q) to fail closed", bad)
+		}
+		if _, err := FilterTasks(tasks, bad); err == nil {
+			t.Fatalf("expected FilterTasks(%q) to fail closed", bad)
+		}
+	}
+}

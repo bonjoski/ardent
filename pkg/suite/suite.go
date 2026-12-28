@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -919,4 +920,67 @@ func hasControlChars(s string) bool {
 		}
 	}
 	return false
+}
+
+func parseGlobPatterns(expr string) ([]string, error) {
+	parts := strings.Split(expr, ",")
+	patterns := make([]string, 0, len(parts))
+	for _, raw := range parts {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			return nil, fmt.Errorf("%w: empty pattern in filter %q", ErrValidation, expr)
+		}
+		if strings.ContainsRune(p, '/') || hasControlChars(p) {
+			return nil, fmt.Errorf("%w: invalid glob pattern %q", ErrValidation, p)
+		}
+		if _, err := path.Match(p, "probe"); err != nil {
+			return nil, fmt.Errorf("%w: malformed glob pattern %q: %v", ErrValidation, p, err)
+		}
+		patterns = append(patterns, p)
+	}
+	if len(patterns) == 0 {
+		return nil, fmt.Errorf("%w: filter expression is empty", ErrValidation)
+	}
+	return patterns, nil
+}
+
+func filterByGlob[T any](items []T, expr string, kind string, idFn func(T) string) ([]T, error) {
+	patterns, err := parseGlobPatterns(expr)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]T, 0, len(items))
+	for _, item := range items {
+		id := idFn(item)
+		matched := false
+		for _, p := range patterns {
+			ok, matchErr := path.Match(p, id)
+			if matchErr != nil {
+				return nil, fmt.Errorf("%w: malformed %s glob %q: %v", ErrValidation, kind, p, matchErr)
+			}
+			if ok {
+				matched = true
+				break
+			}
+		}
+		if matched {
+			out = append(out, item)
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("%w: zero %ss matched filter %q", ErrValidation, kind, expr)
+	}
+	return out, nil
+}
+
+// FilterCandidates returns the subset of candidates whose IDs match any comma-separated path.Match glob in expr,
+// preserving original suite order and failing closed if no candidates match or any pattern is invalid.
+func FilterCandidates(cands []Candidate, expr string) ([]Candidate, error) {
+	return filterByGlob(cands, expr, "candidate", func(c Candidate) string { return c.ID })
+}
+
+// FilterTasks returns the subset of tasks whose IDs match any comma-separated path.Match glob in expr,
+// preserving original suite order and failing closed if no tasks match or any pattern is invalid.
+func FilterTasks(tasks []Task, expr string) ([]Task, error) {
+	return filterByGlob(tasks, expr, "task", func(t Task) string { return t.ID })
 }

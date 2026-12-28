@@ -22,6 +22,9 @@ import (
 const (
 	// MaxStoredExcerptBytes caps persisted diff/failure excerpts per trial.
 	MaxStoredExcerptBytes = 16 * 1024
+	// fixedUTCNano ensures fixed-width lexicographic ordering in SQLite TEXT columns
+	// (RFC3339Nano drops trailing zeros and causes '.1Z' to sort before 'Z').
+	fixedUTCNano = "2006-01-02T15:04:05.000000000Z"
 )
 
 var (
@@ -58,6 +61,7 @@ type TrialResult struct {
 	PromptTokens      int           `json:"prompt_tokens"`
 	OutputTokens      int           `json:"output_tokens"`
 	DiffLines         int           `json:"diff_lines"`
+	Cached            bool          `json:"cached,omitempty"`
 	TraceID           string        `json:"trace_id,omitempty"`
 	FailureReason     string        `json:"failure_reason,omitempty"`
 	DiffExcerpt       string        `json:"diff_excerpt,omitempty"`
@@ -90,6 +94,30 @@ type ComparisonRow struct {
 	AvgDiffLinesA  float64 `json:"avg_diff_lines_a"`
 	AvgDiffLinesB  float64 `json:"avg_diff_lines_b"`
 	DeltaDiffLines float64 `json:"delta_diff_lines"`
+}
+
+// TrialCacheEntry represents a deterministic SHA-256 content-addressed trial cache record.
+type TrialCacheEntry struct {
+	CacheKey      string    `json:"cache_key"`
+	CandidateID   string    `json:"candidate_id"`
+	TaskID        string    `json:"task_id"`
+	CommitSHA     string    `json:"commit_sha"`
+	Passed        bool      `json:"passed"`
+	ExitCode      int       `json:"exit_code"`
+	PromptTokens  int       `json:"prompt_tokens"`
+	OutputTokens  int       `json:"output_tokens"`
+	DiffLines     int       `json:"diff_lines"`
+	FailureReason string    `json:"failure_reason,omitempty"`
+	DiffExcerpt   string    `json:"diff_excerpt,omitempty"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
+// CacheStats summarizes the contents of the trial_cache table.
+type CacheStats struct {
+	Entries     int64  `json:"entries"`
+	ApproxBytes int64  `json:"approx_bytes"`
+	OldestAt    string `json:"oldest_at,omitempty"`
+	NewestAt    string `json:"newest_at,omitempty"`
 }
 
 // Store persists eval runs and redacted trial metrics in a local SQLite WAL database.
@@ -258,6 +286,7 @@ CREATE TABLE IF NOT EXISTS trials (
 	prompt_tokens  INTEGER NOT NULL DEFAULT 0,
 	output_tokens  INTEGER NOT NULL DEFAULT 0,
 	diff_lines     INTEGER NOT NULL DEFAULT 0,
+	cached         INTEGER NOT NULL DEFAULT 0,
 	trace_id       TEXT NOT NULL DEFAULT '',
 	failure_reason TEXT NOT NULL DEFAULT '',
 	diff_excerpt   TEXT NOT NULL DEFAULT '',
@@ -267,6 +296,23 @@ CREATE TABLE IF NOT EXISTS trials (
 
 CREATE INDEX IF NOT EXISTS idx_trials_run_id ON trials(run_id);
 CREATE INDEX IF NOT EXISTS idx_trials_run_cand ON trials(run_id, candidate_id);
+
+CREATE TABLE IF NOT EXISTS trial_cache (
+	cache_key      TEXT PRIMARY KEY,
+	candidate_id   TEXT NOT NULL DEFAULT '',
+	task_id        TEXT NOT NULL DEFAULT '',
+	commit_sha     TEXT NOT NULL,
+	passed         INTEGER NOT NULL,
+	exit_code      INTEGER NOT NULL,
+	prompt_tokens  INTEGER NOT NULL DEFAULT 0,
+	output_tokens  INTEGER NOT NULL DEFAULT 0,
+	diff_lines     INTEGER NOT NULL DEFAULT 0,
+	failure_reason TEXT NOT NULL DEFAULT '',
+	diff_excerpt   TEXT NOT NULL DEFAULT '',
+	created_at     TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_trial_cache_created_at ON trial_cache(created_at);
 `
 	if _, err := db.Exec(schema); err != nil {
 		return fmt.Errorf("migrate evals.db: %w", err)
@@ -321,6 +367,7 @@ func ensureTrialPhaseColumns(db *sql.DB) error {
 	}{
 		{name: "inference_ms", ddl: `ALTER TABLE trials ADD COLUMN inference_ms INTEGER NOT NULL DEFAULT 0`},
 		{name: "grade_ms", ddl: `ALTER TABLE trials ADD COLUMN grade_ms INTEGER NOT NULL DEFAULT 0`},
+		{name: "cached", ddl: `ALTER TABLE trials ADD COLUMN cached INTEGER NOT NULL DEFAULT 0`},
 	} {
 		if cols[col.name] {
 			continue
@@ -382,12 +429,16 @@ func (s *Store) RecordTrial(tr TrialResult, extraSecrets ...string) error {
 	if tr.Passed {
 		passedInt = 1
 	}
+	cachedInt := 0
+	if tr.Cached {
+		cachedInt = 1
+	}
 	reason := truncateBytes(redact.ScrubText(tr.FailureReason, extraSecrets...), MaxStoredExcerptBytes)
 	diffEx := truncateBytes(redact.ScrubText(tr.DiffExcerpt, extraSecrets...), MaxStoredExcerptBytes)
 
 	_, err := s.db.Exec(
-		`INSERT INTO trials (run_id, task_id, candidate_id, attempt, passed, exit_code, duration_ms, inference_ms, grade_ms, prompt_tokens, output_tokens, diff_lines, trace_id, failure_reason, diff_excerpt, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO trials (run_id, task_id, candidate_id, attempt, passed, exit_code, duration_ms, inference_ms, grade_ms, prompt_tokens, output_tokens, diff_lines, cached, trace_id, failure_reason, diff_excerpt, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		tr.RunID,
 		tr.TaskID,
 		tr.CandidateID,
@@ -400,12 +451,117 @@ func (s *Store) RecordTrial(tr TrialResult, extraSecrets ...string) error {
 		tr.PromptTokens,
 		tr.OutputTokens,
 		tr.DiffLines,
+		cachedInt,
 		tr.TraceID,
 		reason,
 		diffEx,
 		tr.CreatedAt.UTC().Format(time.RFC3339Nano),
 	)
 	return err
+}
+
+// GetTrialCache looks up a deterministic trial cache record by SHA-256 cacheKey.
+func (s *Store) GetTrialCache(cacheKey string) (*TrialCacheEntry, bool, error) {
+	if strings.TrimSpace(cacheKey) == "" {
+		return nil, false, nil
+	}
+	row := s.db.QueryRow(
+		`SELECT cache_key, candidate_id, task_id, commit_sha, passed, exit_code, prompt_tokens, output_tokens, diff_lines, failure_reason, diff_excerpt, created_at
+		 FROM trial_cache WHERE cache_key = ?`, cacheKey,
+	)
+	var e TrialCacheEntry
+	var passedInt int
+	var createdStr string
+	err := row.Scan(
+		&e.CacheKey, &e.CandidateID, &e.TaskID, &e.CommitSHA, &passedInt, &e.ExitCode,
+		&e.PromptTokens, &e.OutputTokens, &e.DiffLines, &e.FailureReason, &e.DiffExcerpt, &createdStr,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	e.Passed = passedInt != 0
+	if ts, parseErr := time.Parse(time.RFC3339Nano, createdStr); parseErr == nil {
+		e.CreatedAt = ts
+	}
+	return &e, true, nil
+}
+
+// PutTrialCache scrubs secrets from text excerpts and persists a deterministic trial cache entry.
+func (s *Store) PutTrialCache(entry TrialCacheEntry, extraSecrets ...string) error {
+	if strings.TrimSpace(entry.CacheKey) == "" {
+		return errors.New("trial cache key is required")
+	}
+	if entry.CreatedAt.IsZero() {
+		entry.CreatedAt = time.Now().UTC()
+	}
+	passedInt := 0
+	if entry.Passed {
+		passedInt = 1
+	}
+	reason := truncateBytes(redact.ScrubText(entry.FailureReason, extraSecrets...), MaxStoredExcerptBytes)
+	diffEx := truncateBytes(redact.ScrubText(entry.DiffExcerpt, extraSecrets...), MaxStoredExcerptBytes)
+
+	_, err := s.db.Exec(
+		`INSERT INTO trial_cache (cache_key, candidate_id, task_id, commit_sha, passed, exit_code, prompt_tokens, output_tokens, diff_lines, failure_reason, diff_excerpt, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(cache_key) DO UPDATE SET
+		   candidate_id = excluded.candidate_id,
+		   task_id = excluded.task_id,
+		   commit_sha = excluded.commit_sha,
+		   passed = excluded.passed,
+		   exit_code = excluded.exit_code,
+		   prompt_tokens = excluded.prompt_tokens,
+		   output_tokens = excluded.output_tokens,
+		   diff_lines = excluded.diff_lines,
+		   failure_reason = excluded.failure_reason,
+		   diff_excerpt = excluded.diff_excerpt,
+		   created_at = excluded.created_at`,
+		entry.CacheKey,
+		entry.CandidateID,
+		entry.TaskID,
+		entry.CommitSHA,
+		passedInt,
+		entry.ExitCode,
+		entry.PromptTokens,
+		entry.OutputTokens,
+		entry.DiffLines,
+		reason,
+		diffEx,
+		entry.CreatedAt.UTC().Format(fixedUTCNano),
+	)
+	return err
+}
+
+// TrialCacheStats returns entry count, approximate stored bytes, and oldest/newest timestamps for trial_cache.
+func (s *Store) TrialCacheStats() (*CacheStats, error) {
+	var stats CacheStats
+	row := s.db.QueryRow(
+		`SELECT COUNT(*),
+		        COALESCE(SUM(LENGTH(cache_key) + LENGTH(candidate_id) + LENGTH(task_id) + LENGTH(commit_sha) + LENGTH(failure_reason) + LENGTH(diff_excerpt) + LENGTH(created_at) + 48), 0),
+		        COALESCE(MIN(created_at), ''),
+		        COALESCE(MAX(created_at), '')
+		 FROM trial_cache`,
+	)
+	if err := row.Scan(&stats.Entries, &stats.ApproxBytes, &stats.OldestAt, &stats.NewestAt); err != nil {
+		return nil, err
+	}
+	return &stats, nil
+}
+
+// ClearTrialCache truncates all entries in trial_cache and returns the number of removed entries.
+func (s *Store) ClearTrialCache() (int64, error) {
+	res, err := s.db.Exec(`DELETE FROM trial_cache`)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 func durationMsNonNeg(d time.Duration) int64 {
@@ -460,7 +616,7 @@ func (s *Store) ListRuns(limit int) ([]Run, error) {
 // ListTrials returns all trial records belonging to runID.
 func (s *Store) ListTrials(runID string) ([]TrialResult, error) {
 	rows, err := s.db.Query(
-		`SELECT run_id, task_id, candidate_id, attempt, passed, exit_code, duration_ms, inference_ms, grade_ms, prompt_tokens, output_tokens, diff_lines, trace_id, failure_reason, diff_excerpt, created_at
+		`SELECT run_id, task_id, candidate_id, attempt, passed, exit_code, duration_ms, inference_ms, grade_ms, prompt_tokens, output_tokens, diff_lines, cached, trace_id, failure_reason, diff_excerpt, created_at
 		 FROM trials WHERE run_id = ? ORDER BY candidate_id, task_id, attempt`, runID,
 	)
 	if err != nil {
@@ -471,17 +627,18 @@ func (s *Store) ListTrials(runID string) ([]TrialResult, error) {
 	var out []TrialResult
 	for rows.Next() {
 		var tr TrialResult
-		var passedInt int
+		var passedInt, cachedInt int
 		var durMs, infMs, gradeMs int64
 		var createdStr string
 		if err := rows.Scan(
 			&tr.RunID, &tr.TaskID, &tr.CandidateID, &tr.Attempt, &passedInt,
 			&tr.ExitCode, &durMs, &infMs, &gradeMs, &tr.PromptTokens, &tr.OutputTokens, &tr.DiffLines,
-			&tr.TraceID, &tr.FailureReason, &tr.DiffExcerpt, &createdStr,
+			&cachedInt, &tr.TraceID, &tr.FailureReason, &tr.DiffExcerpt, &createdStr,
 		); err != nil {
 			return nil, err
 		}
 		tr.Passed = passedInt != 0
+		tr.Cached = cachedInt != 0
 		tr.Duration = time.Duration(durMs) * time.Millisecond
 		tr.InferenceDuration = time.Duration(infMs) * time.Millisecond
 		tr.GradeDuration = time.Duration(gradeMs) * time.Millisecond
@@ -512,14 +669,15 @@ func SummarizeTrials(trials []TrialResult) []CandidateSummary {
 		c int
 	}
 	type candAgg struct {
-		total              int
-		passed             int
-		durMsSum           float64
-		inferenceMsSum     float64
-		inferenceOutTokens int
-		outTokens          int
-		diffSum            int
-		perTask            map[string]*taskCounts
+		total               int
+		passed              int
+		durMsSum            float64
+		nonCachedDurMsSum   float64
+		inferenceMsSum      float64
+		inferenceOutTokens  int
+		nonCachedOutTokens  int
+		diffSum             int
+		perTask             map[string]*taskCounts
 	}
 
 	byCand := make(map[string]*candAgg)
@@ -533,13 +691,17 @@ func SummarizeTrials(trials []TrialResult) []CandidateSummary {
 		if tr.Passed {
 			agg.passed++
 		}
+		durMs := float64(durationMsNonNeg(tr.Duration))
 		infMs := durationMsNonNeg(tr.InferenceDuration)
-		agg.durMsSum += float64(durationMsNonNeg(tr.Duration))
+		agg.durMsSum += durMs
 		agg.inferenceMsSum += float64(infMs)
 		if infMs > 0 {
 			agg.inferenceOutTokens += tr.OutputTokens
 		}
-		agg.outTokens += tr.OutputTokens
+		if !tr.Cached {
+			agg.nonCachedDurMsSum += durMs
+			agg.nonCachedOutTokens += tr.OutputTokens
+		}
 		agg.diffSum += tr.DiffLines
 
 		tc, ok := agg.perTask[tr.TaskID]
@@ -566,8 +728,8 @@ func SummarizeTrials(trials []TrialResult) []CandidateSummary {
 		tps := 0.0
 		if agg.inferenceMsSum > 0 && agg.inferenceOutTokens > 0 {
 			tps = float64(agg.inferenceOutTokens) / (agg.inferenceMsSum / 1000.0)
-		} else if agg.durMsSum > 0 && agg.outTokens > 0 {
-			tps = float64(agg.outTokens) / (agg.durMsSum / 1000.0)
+		} else if agg.nonCachedDurMsSum > 0 && agg.nonCachedOutTokens > 0 {
+			tps = float64(agg.nonCachedOutTokens) / (agg.nonCachedDurMsSum / 1000.0)
 		}
 		out = append(out, CandidateSummary{
 			CandidateID:   cid,

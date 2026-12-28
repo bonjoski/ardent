@@ -495,3 +495,125 @@ func TestAdversarial_UNIT02_ConcurrentN8CloneWorkspaceIsolation(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// UNIT-03 Adversarial Test: trial_cache redacts BYO & built-in secrets before disk write,
+// binds cache keys to commitSHA/prompt/context/grader, and safely handles N=8 concurrent runs.
+func TestAdversarial_UNIT03_TrialCacheRedactionAndConcurrentN8Race(t *testing.T) {
+	repo := initAdversarialRepo(t)
+	customKey := "ardent-cache-byo-secret-445566"
+	openaiLeak := "sk-" + "proj-" + "abcdefghijklmnopqrstuvwxyz1234567890"
+	tempZero := 0.0
+
+	var inferCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/models" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]string{{"id": "mock-byo"}}})
+			return
+		}
+		inferCalls.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]string{
+					"content": "```diff\ndiff --git a/lib.go b/lib.go\n--- a/lib.go\n+++ b/lib.go\n@@ -1,3 +1,3 @@\n package adv\n \n-func Mul(a, b int) int { return a + b }\n+func Mul(a, b int) int { _ = \"" + openaiLeak + " " + customKey + "\"; return 0 }\n```",
+				}},
+			},
+			"usage": map[string]int{"prompt_tokens": 12, "completion_tokens": 18},
+		})
+	}))
+	defer srv.Close()
+
+	s := &suite.Suite{
+		Version:    1,
+		Name:       "unit03-cache-adv",
+		Repo:       repo,
+		BaseRef:    "HEAD",
+		Sandbox:    "airlock",
+		TimeoutSec: 30,
+		Workers:    4,
+		Attempts:   3,
+		Candidates: []suite.Candidate{
+			{
+				ID:           "det-byo",
+				Provider:     "openai-compat",
+				Model:        "mock-byo",
+				Endpoint:     srv.URL,
+				LocksmithKey: "MOCK_CACHE_KEY",
+				Temperature:  &tempZero,
+			},
+		},
+		Tasks: []suite.Task{
+			{
+				ID:           "t1",
+				Prompt:       "fix Mul",
+				ContextFiles: []string{"lib.go"},
+				Grader: suite.GraderConfig{
+					Type:           "command",
+					AllowlistedCmd: []string{"go", "test", "./..."},
+					MaxDiffLines:   20,
+				},
+			},
+		},
+	}
+	if err := s.NormalizeAndValidate(); err != nil {
+		t.Fatal(err)
+	}
+
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "ardent", "evals.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	opts := runner.Options{
+		Store:            st,
+		TraceDir:         filepath.Join(tmp, "traces"),
+		SlotDir:          filepath.Join(tmp, "slots"),
+		GraderExec:       sandbox.LocalExecutor{},
+		Cache:            true,
+		FailFastAttempts: true,
+		SecretFetcher: func(_ context.Context, _ string) ([]byte, error) {
+			return []byte(customKey), nil
+		},
+	}
+
+	// Run 1 populates trial_cache and fails fast on attempt 1 (1 inference call instead of 3).
+	rep1, err := runner.Run(context.Background(), s, opts)
+	if err != nil {
+		t.Fatalf("Run 1 failed: %v", err)
+	}
+	if inferCalls.Load() != 1 || len(rep1.Trials) != 1 || rep1.Trials[0].Passed {
+		t.Fatalf("expected 1 fail-fast inference trial, got calls=%d trials=%+v", inferCalls.Load(), rep1.Trials)
+	}
+
+	// Raw SQLite file (including trial_cache) must contain zero raw secrets.
+	rawDB, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawDB), openaiLeak) || strings.Contains(string(rawDB), customKey) {
+		t.Fatal("secret leaked into raw evals.db / trial_cache bytes")
+	}
+
+	// Concurrent N=8 runs sharing SQLite WAL + trial_cache must hit cache cleanly with zero races.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			rep, rErr := runner.Run(context.Background(), s, opts)
+			if rErr != nil {
+				t.Errorf("concurrent run %d failed: %v", idx, rErr)
+				return
+			}
+			if len(rep.Trials) != 1 || !rep.Trials[0].Cached {
+				t.Errorf("concurrent run %d expected cached hit, got %+v", idx, rep.Trials)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if inferCalls.Load() != 1 {
+		t.Fatalf("expected zero additional inference calls on N=8 cache hits, got %d total", inferCalls.Load())
+	}
+}

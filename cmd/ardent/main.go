@@ -57,6 +57,8 @@ func runCLIWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 		return cmdReport(args[1:], stdout, stderr)
 	case "compare":
 		return cmdCompare(args[1:], stdout, stderr)
+	case "cache":
+		return cmdCache(args[1:], stdout, stderr)
 	case "policy":
 		return cmdPolicy(args[1:], stdin, stdout, stderr)
 	case "version", "--version", "-v":
@@ -84,6 +86,7 @@ Usage:
   ardent list [--limit 25] [--json]                     List recorded eval runs from ~/.ardent/evals.db
   ardent report <run-id> [--markdown] [--json]          Render per-candidate leaderboard for a run
   ardent compare <run-a> <run-b> [--markdown] [--json]  Compare two runs side-by-side
+  ardent cache <stats|clear> [flags]                    Inspect or truncate deterministic trial_cache
   ardent policy <manifest|validate> [flags]             Inspect PPMS v1 manifest or validate EPVP 1.0 policy (--stdin)
   ardent version [--json]                               Print version
 `, normalizedVersion())
@@ -181,6 +184,10 @@ func cmdRun(args []string, stdout, stderr io.Writer, activePolicy epvp.Policy, p
 	workers := fs.Int("workers", 0, "override bounded concurrency (1..4)")
 	timeoutSec := fs.Int("timeout", 0, "override per-trial timeout in seconds")
 	attempts := fs.Int("attempts", 0, "override attempts per (task, candidate) for pass@k")
+	candidateFilter := fs.String("candidate", "", "comma-separated path.Match globs of candidate IDs to run")
+	taskFilter := fs.String("task", "", "comma-separated path.Match globs of task IDs to run")
+	useCache := fs.Bool("cache", false, "enable opt-in SHA-256 deterministic SQLite trial cache (temperature == 0 only)")
+	failFastAttempts := fs.Bool("fail-fast-attempts", false, "stop remaining attempts for a (candidate, task) pair on first failure")
 	traceAll := fs.Bool("trace-all", false, "write Tinmind traces for passing trials as well as failures")
 	remember := fs.Bool("remember", false, "record winning summary into Coppermind on completion")
 	asMarkdown := fs.Bool("markdown", false, "render Markdown leaderboard")
@@ -192,11 +199,31 @@ func cmdRun(args []string, stdout, stderr io.Writer, activePolicy epvp.Policy, p
 		fmt.Fprintln(stderr, "usage: ardent run <eval.yaml> [flags]")
 		return 2
 	}
+	setFlags := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		setFlags[f.Name] = true
+	})
 
 	s, err := suite.LoadFile(fs.Arg(0))
 	if err != nil {
 		fmt.Fprintf(stderr, "suite validation failed: %v\n", err)
 		return 1
+	}
+	if setFlags["candidate"] {
+		filtered, fErr := suite.FilterCandidates(s.Candidates, *candidateFilter)
+		if fErr != nil {
+			fmt.Fprintf(stderr, "invalid --candidate filter: %v\n", fErr)
+			return 2
+		}
+		s.Candidates = filtered
+	}
+	if setFlags["task"] {
+		filtered, fErr := suite.FilterTasks(s.Tasks, *taskFilter)
+		if fErr != nil {
+			fmt.Fprintf(stderr, "invalid --task filter: %v\n", fErr)
+			return 2
+		}
+		s.Tasks = filtered
 	}
 	if policyActive {
 		if pErr := activePolicy.EnforceSuite(s, *workers, *attempts, *timeoutSec); pErr != nil {
@@ -223,13 +250,15 @@ func cmdRun(args []string, stdout, stderr io.Writer, activePolicy epvp.Policy, p
 	}
 
 	report, err := runner.Run(ctx, s, runner.Options{
-		Store:          st,
-		TraceDir:       *traceDir,
-		TraceAll:       *traceAll,
-		Workers:        *workers,
-		TimeoutSec:     *timeoutSec,
-		Attempts:       *attempts,
-		ProgressWriter: progressOut,
+		Store:            st,
+		TraceDir:         *traceDir,
+		TraceAll:         *traceAll,
+		Cache:            *useCache,
+		FailFastAttempts: *failFastAttempts,
+		Workers:          *workers,
+		TimeoutSec:       *timeoutSec,
+		Attempts:         *attempts,
+		ProgressWriter:   progressOut,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "run failed: %v\n", err)
@@ -401,6 +430,113 @@ func cmdVersion(args []string, stdout, stderr io.Writer) int {
 		_ = json.NewEncoder(stdout).Encode(map[string]string{"name": "ardent", "version": v})
 	} else {
 		fmt.Fprintf(stdout, "ardent v%s\n", v)
+	}
+	return 0
+}
+
+func cmdCache(args []string, stdout, stderr io.Writer) int {
+	const usage = `Usage: ardent cache <stats|clear> [flags]
+
+Manage the deterministic SHA-256 SQLite trial_cache table.
+
+Subcommands:
+  stats [--db ...] [--json]   Print cached entry count, approximate size, and timestamps
+  clear [--db ...] [--yes]    Truncate all entries from trial_cache
+`
+	if len(args) == 0 {
+		fmt.Fprint(stdout, usage)
+		return 2
+	}
+	switch args[0] {
+	case "help", "-h", "--help":
+		fmt.Fprint(stdout, usage)
+		return 0
+	case "stats":
+		return cmdCacheStats(args[1:], stdout, stderr)
+	case "clear":
+		return cmdCacheClear(args[1:], stdout, stderr)
+	default:
+		fmt.Fprintf(stderr, "ardent cache: unknown subcommand %q\n\n%s", args[0], usage)
+		return 2
+	}
+}
+
+func cmdCacheStats(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("cache stats", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dbPath := fs.String("db", "", "override SQLite leaderboard DB path")
+	asJSON := fs.Bool("json", false, "emit JSON output")
+	if err := parseInterspersedFlags(fs, args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintln(stderr, "usage: ardent cache stats [--db ...] [--json]")
+		return 2
+	}
+	st, err := store.Open(*dbPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "open store failed: %v\n", err)
+		return 1
+	}
+	defer st.Close()
+
+	stats, err := st.TrialCacheStats()
+	if err != nil {
+		fmt.Fprintf(stderr, "cache stats failed: %v\n", err)
+		return 1
+	}
+	if *asJSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(stats)
+		return 0
+	}
+	oldest := stats.OldestAt
+	if oldest == "" {
+		oldest = "(none)"
+	}
+	newest := stats.NewestAt
+	if newest == "" {
+		newest = "(none)"
+	}
+	fmt.Fprintf(stdout, "Entries:     %d\nApprox size: %d bytes\nOldest:      %s\nNewest:      %s\n",
+		stats.Entries, stats.ApproxBytes, oldest, newest)
+	return 0
+}
+
+func cmdCacheClear(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("cache clear", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dbPath := fs.String("db", "", "override SQLite leaderboard DB path")
+	yes := fs.Bool("yes", false, "confirm truncating trial_cache")
+	asJSON := fs.Bool("json", false, "emit JSON output")
+	if err := parseInterspersedFlags(fs, args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintln(stderr, "usage: ardent cache clear [--db ...] [--yes]")
+		return 2
+	}
+	if !*yes {
+		fmt.Fprintln(stderr, "refusing to clear trial_cache without --yes")
+		return 2
+	}
+	st, err := store.Open(*dbPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "open store failed: %v\n", err)
+		return 1
+	}
+	defer st.Close()
+
+	removed, err := st.ClearTrialCache()
+	if err != nil {
+		fmt.Fprintf(stderr, "cache clear failed: %v\n", err)
+		return 1
+	}
+	if *asJSON {
+		_ = json.NewEncoder(stdout).Encode(map[string]int64{"cleared": removed})
+	} else {
+		fmt.Fprintf(stdout, "Cleared %d cached trial entries.\n", removed)
 	}
 	return 0
 }

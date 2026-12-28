@@ -1109,3 +1109,310 @@ func TestRun_ZeroCheckoutSymlinkContextFileFailsClosed(t *testing.T) {
 		t.Fatalf("expected fail-closed prompt context rejection, got %+v", rep.Trials)
 	}
 }
+
+func TestRun_TrialCacheHitMissEligibilityAndInvalidation(t *testing.T) {
+	repo := createSampleGitRepo(t)
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ardent", "evals.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	tempZero := 0.0
+	tempWarm := 0.2
+	thinkFalse := false
+	s := &suite.Suite{
+		Version:    1,
+		Name:       "cache-suite",
+		Repo:       repo,
+		BaseRef:    "HEAD",
+		Sandbox:    "airlock",
+		TimeoutSec: 30,
+		Workers:    2,
+		Attempts:   1,
+		Candidates: []suite.Candidate{
+			{ID: "det", Provider: "ollama", Model: "m1", Temperature: &tempZero, MaxTokens: 256, Think: &thinkFalse, Format: "json"},
+			{ID: "warm", Provider: "ollama", Model: "m1", Temperature: &tempWarm},
+			{ID: "unset", Provider: "ollama", Model: "m1"},
+		},
+		Tasks: []suite.Task{
+			{
+				ID:           "t1",
+				Prompt:       "emit ok json",
+				ContextFiles: []string{"calc.go"},
+				Grader:       suite.GraderConfig{Type: "json-schema", RequiredJSONKeys: []string{"ok"}},
+			},
+		},
+	}
+	if err := s.NormalizeAndValidate(); err != nil {
+		t.Fatal(err)
+	}
+
+	var callsByCand sync.Map
+	factory := func(c suite.Candidate, _ time.Duration) (provider.Client, error) {
+		return &fakeProviderClient{
+			generateFn: func(_ context.Context, _ provider.GenerateRequest) (*provider.GenerateResponse, error) {
+				ptr, _ := callsByCand.LoadOrStore(c.ID, new(atomic.Int32))
+				ptr.(*atomic.Int32).Add(1)
+				time.Sleep(25 * time.Millisecond)
+				return &provider.GenerateResponse{Content: `{"ok":true}`, PromptTokens: 15, OutputTokens: 30}, nil
+			},
+		}, nil
+	}
+
+	// Run 1: populates trial_cache ONLY for temperature == 0 ("det").
+	rep1, err := Run(context.Background(), s, Options{
+		Store:         st,
+		TraceDir:      filepath.Join(tmp, "traces"),
+		SlotDir:       filepath.Join(tmp, "slots"),
+		Cache:         true,
+		ClientFactory: factory,
+	})
+	if err != nil {
+		t.Fatalf("Run 1 failed: %v", err)
+	}
+	if rep1.Run.PassedTrials != 3 {
+		t.Fatalf("Run 1 passed = %d, want 3", rep1.Run.PassedTrials)
+	}
+	stats1, err := st.TrialCacheStats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats1.Entries != 1 {
+		t.Fatalf("expected exactly 1 cached entry (temperature==0 only), got %d", stats1.Entries)
+	}
+
+	// Run 2: "det" hits cache (0 new Generate calls, Cached=true, InferenceDuration=0); "warm" and "unset" bypass cache.
+	rep2, err := Run(context.Background(), s, Options{
+		Store:         st,
+		TraceDir:      filepath.Join(tmp, "traces"),
+		SlotDir:       filepath.Join(tmp, "slots"),
+		Cache:         true,
+		ClientFactory: factory,
+	})
+	if err != nil {
+		t.Fatalf("Run 2 failed: %v", err)
+	}
+	getCalls := func(id string) int32 {
+		v, ok := callsByCand.Load(id)
+		if !ok {
+			return 0
+		}
+		return v.(*atomic.Int32).Load()
+	}
+	if getCalls("det") != 1 || getCalls("warm") != 2 || getCalls("unset") != 2 {
+		t.Fatalf("unexpected Generate call counts: det=%d warm=%d unset=%d", getCalls("det"), getCalls("warm"), getCalls("unset"))
+	}
+	for _, tr := range rep2.Trials {
+		if tr.CandidateID == "det" {
+			if !tr.Cached || tr.InferenceDuration != 0 || !tr.Passed || tr.OutputTokens != 30 || tr.PromptTokens != 15 {
+				t.Fatalf("unexpected cached trial result for det: %+v", tr)
+			}
+		} else if tr.Cached {
+			t.Fatalf("non-deterministic candidate %s must not hit cache", tr.CandidateID)
+		}
+	}
+
+	// Run 3: advancing commitSHA invalidates cache cleanly (new Generate call).
+	if err := os.WriteFile(filepath.Join(repo, "calc.go"), []byte("package sample\n\nfunc Add(a, b int) int { return a + b }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	commitCmd := exec.Command("git", "-C", repo, "commit", "--no-gpg-sign", "-a", "-m", "fix calc")
+	commitCmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com",
+		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+	)
+	if out, err := commitCmd.CombinedOutput(); err != nil {
+		t.Fatalf("git commit: %v (%s)", err, out)
+	}
+	rep3, err := Run(context.Background(), s, Options{
+		Store:         st,
+		TraceDir:      filepath.Join(tmp, "traces"),
+		SlotDir:       filepath.Join(tmp, "slots"),
+		Cache:         true,
+		ClientFactory: factory,
+	})
+	if err != nil {
+		t.Fatalf("Run 3 failed: %v", err)
+	}
+	if getCalls("det") != 2 {
+		t.Fatalf("commit change must invalidate cache for det, got %d calls", getCalls("det"))
+	}
+	for _, tr := range rep3.Trials {
+		if tr.CandidateID == "det" && tr.Cached {
+			t.Fatalf("expected cache miss on new commitSHA, got Cached=true")
+		}
+	}
+
+	// Distinct endpoints with the same generic model name must produce distinct cache keys.
+	k1, err := ComputeTrialCacheKey(strings.Repeat("a", 40), suite.Candidate{
+		Provider: "mlx", Endpoint: "http://127.0.0.1:8080", Model: "default", Temperature: &tempZero,
+	}, s.Tasks[0], "prompt", map[string]cachedContextFile{"calc.go": {data: []byte("x")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	k2, err := ComputeTrialCacheKey(strings.Repeat("a", 40), suite.Candidate{
+		Provider: "mlx", Endpoint: "http://127.0.0.1:8081", Model: "default", Temperature: &tempZero,
+	}, s.Tasks[0], "prompt", map[string]cachedContextFile{"calc.go": {data: []byte("x")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k1 == k2 {
+		t.Fatalf("expected distinct cache keys for distinct endpoints, got identical %s", k1)
+	}
+}
+
+func TestRun_TrialCacheNeverCachesTransientFailures(t *testing.T) {
+	repo := createSampleGitRepo(t)
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ardent", "evals.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	tempZero := 0.0
+	s := newJSONSuite(repo, 1, []suite.Candidate{
+		{ID: "det", Provider: "ollama", Model: "m1", Temperature: &tempZero},
+	}, 1)
+	if err := s.NormalizeAndValidate(); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls atomic.Int32
+	rep, err := Run(context.Background(), s, Options{
+		Store:    st,
+		TraceDir: filepath.Join(tmp, "traces"),
+		SlotDir:  filepath.Join(tmp, "slots"),
+		Cache:    true,
+		ClientFactory: func(_ suite.Candidate, _ time.Duration) (provider.Client, error) {
+			return &fakeProviderClient{
+				generateFn: func(_ context.Context, _ provider.GenerateRequest) (*provider.GenerateResponse, error) {
+					if calls.Add(1) == 1 {
+						return nil, errors.New("http 503 temporary outage")
+					}
+					return &provider.GenerateResponse{Content: `{"ok":true}`}, nil
+				},
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Run 1 failed: %v", err)
+	}
+	if rep.Trials[0].Passed {
+		t.Fatal("expected trial 1 to fail")
+	}
+	stats, err := st.TrialCacheStats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Entries != 0 {
+		t.Fatalf("transient Generate failure must NOT be cached, got %d cache entries", stats.Entries)
+	}
+
+	rep2, err := Run(context.Background(), s, Options{
+		Store:    st,
+		TraceDir: filepath.Join(tmp, "traces"),
+		SlotDir:  filepath.Join(tmp, "slots"),
+		Cache:    true,
+		ClientFactory: func(_ suite.Candidate, _ time.Duration) (provider.Client, error) {
+			return &fakeProviderClient{
+				generateFn: func(_ context.Context, _ provider.GenerateRequest) (*provider.GenerateResponse, error) {
+					calls.Add(1)
+					return &provider.GenerateResponse{Content: `{"ok":true}`}, nil
+				},
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Run 2 failed: %v", err)
+	}
+	if !rep2.Trials[0].Passed || calls.Load() != 2 {
+		t.Fatalf("expected Run 2 to recover cleanly after uncached transient error, passed=%v calls=%d", rep2.Trials[0].Passed, calls.Load())
+	}
+}
+
+func TestRun_FailFastAttemptsStopsRemainingAttemptsPerPair(t *testing.T) {
+	repo := createSampleGitRepo(t)
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ardent", "evals.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Exercise both local-GPU barrier wave (ollama) and non-local group (openai-compat) with workers > 1 and attempts = 4.
+	s := &suite.Suite{
+		Version:    1,
+		Name:       "fail-fast-attempts",
+		Repo:       repo,
+		BaseRef:    "HEAD",
+		Sandbox:    "airlock",
+		TimeoutSec: 30,
+		Workers:    3,
+		Attempts:   4,
+		Candidates: []suite.Candidate{
+			{ID: "gpu", Provider: "ollama", Model: "m1", Workers: 2},
+			{ID: "remote", Provider: "openai-compat", Endpoint: "http://127.0.0.1:8080", Model: "m2", Workers: 3},
+		},
+		Tasks: []suite.Task{
+			{ID: "fail-first", Prompt: "task-fail-1", Grader: suite.GraderConfig{Type: "json-schema", RequiredJSONKeys: []string{"ok"}}},
+			{ID: "fail-second", Prompt: "task-fail-2", Grader: suite.GraderConfig{Type: "json-schema", RequiredJSONKeys: []string{"ok"}}},
+			{ID: "pass-all", Prompt: "task-pass-all", Grader: suite.GraderConfig{Type: "json-schema", RequiredJSONKeys: []string{"ok"}}},
+		},
+	}
+	if err := s.NormalizeAndValidate(); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	counts := make(map[string]int)
+	rep, err := Run(context.Background(), s, Options{
+		Store:            st,
+		TraceDir:         filepath.Join(tmp, "traces"),
+		SlotDir:          filepath.Join(tmp, "slots"),
+		FailFastAttempts: true,
+		ClientFactory: func(c suite.Candidate, _ time.Duration) (provider.Client, error) {
+			return &fakeProviderClient{
+				generateFn: func(_ context.Context, req provider.GenerateRequest) (*provider.GenerateResponse, error) {
+					mu.Lock()
+					counts[c.ID+":"+req.UserPrompt]++
+					n := counts[c.ID+":"+req.UserPrompt]
+					mu.Unlock()
+					switch req.UserPrompt {
+					case "task-fail-1":
+						return &provider.GenerateResponse{Content: `{}`}, nil // fails attempt 1
+					case "task-fail-2":
+						if n == 2 {
+							return &provider.GenerateResponse{Content: `{}`}, nil // fails attempt 2
+						}
+						return &provider.GenerateResponse{Content: `{"ok":true}`}, nil
+					default:
+						return &provider.GenerateResponse{Content: `{"ok":true}`}, nil // passes all 4
+					}
+				},
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+
+	for _, cid := range []string{"gpu", "remote"} {
+		if got := counts[cid+":task-fail-1"]; got != 1 {
+			t.Fatalf("%s/fail-first attempts executed = %d, want 1", cid, got)
+		}
+		if got := counts[cid+":task-fail-2"]; got != 2 {
+			t.Fatalf("%s/fail-second attempts executed = %d, want 2", cid, got)
+		}
+		if got := counts[cid+":task-pass-all"]; got != 4 {
+			t.Fatalf("%s/pass-all attempts executed = %d, want 4", cid, got)
+		}
+	}
+	// Total executed trials = 2 candidates * (1 + 2 + 4) = 14 (not 24).
+	if rep.Run.TotalTrials != 14 || rep.Run.PassedTrials != 10 {
+		t.Fatalf("unexpected run totals: %+v", rep.Run)
+	}
+}

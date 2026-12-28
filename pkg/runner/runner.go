@@ -3,6 +3,9 @@ package runner
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -31,18 +34,20 @@ const (
 
 // Options configures one matrix benchmark run.
 type Options struct {
-	Store          *store.Store
-	TraceDir       string
-	SlotDir        string
-	TraceAll       bool
-	GraderExec     sandbox.Executor
-	AgentExec      sandbox.Executor
-	SecretFetcher  provider.SecretFetcher
-	ClientFactory  func(c suite.Candidate, timeout time.Duration) (provider.Client, error)
-	Workers        int
-	TimeoutSec     int
-	Attempts       int
-	ProgressWriter io.Writer
+	Store            *store.Store
+	TraceDir         string
+	SlotDir          string
+	TraceAll         bool
+	Cache            bool
+	FailFastAttempts bool
+	GraderExec       sandbox.Executor
+	AgentExec        sandbox.Executor
+	SecretFetcher    provider.SecretFetcher
+	ClientFactory    func(c suite.Candidate, timeout time.Duration) (provider.Client, error)
+	Workers          int
+	TimeoutSec       int
+	Attempts         int
+	ProgressWriter   io.Writer
 }
 
 // RunReport summarizes a completed `ardent run`.
@@ -151,6 +156,82 @@ func closeClientIdleConns(c provider.Client) {
 	}
 }
 
+// IsCacheEligible reports whether candidate trials are deterministic direct-LLM calls safe for trial_cache.
+// Only non-agent candidates with an explicit temperature == 0 are eligible.
+func IsCacheEligible(c suite.Candidate) bool {
+	return c.Provider != "agent" && c.Temperature != nil && *c.Temperature == 0
+}
+
+type cacheContextDigest struct {
+	Path   string `json:"path"`
+	SHA256 string `json:"sha256"`
+}
+
+type trialCacheKeyPayload struct {
+	Version      string               `json:"version"`
+	CommitSHA    string               `json:"commit_sha"`
+	Provider     string               `json:"provider"`
+	Endpoint     string               `json:"endpoint"`
+	Model        string               `json:"model"`
+	SystemPrompt string               `json:"system_prompt"`
+	Format       string               `json:"format"`
+	MaxTokens    int                  `json:"max_tokens"`
+	Think        string               `json:"think"`
+	Temperature  string               `json:"temperature"`
+	UserPrompt   string               `json:"user_prompt"`
+	ContextFiles []cacheContextDigest `json:"context_files"`
+	Grader       suite.GraderConfig   `json:"grader"`
+}
+
+// ComputeTrialCacheKey computes the deterministic SHA-256 content-addressed key for a trial.
+func ComputeTrialCacheKey(commitSHA string, cand suite.Candidate, task suite.Task, userPrompt string, contextCache map[string]cachedContextFile) (string, error) {
+	thinkStr := "nil"
+	if cand.Think != nil {
+		if *cand.Think {
+			thinkStr = "true"
+		} else {
+			thinkStr = "false"
+		}
+	}
+	ctxDigests := make([]cacheContextDigest, 0, len(task.ContextFiles))
+	for _, rel := range task.ContextFiles {
+		clean := canonicalContextPath(rel)
+		entry, ok := contextCache[clean]
+		if !ok {
+			return "", fmt.Errorf("context file %q missing from run cache", clean)
+		}
+		if entry.err != nil {
+			return "", entry.err
+		}
+		sum := sha256.Sum256(entry.data)
+		ctxDigests = append(ctxDigests, cacheContextDigest{
+			Path:   clean,
+			SHA256: hex.EncodeToString(sum[:]),
+		})
+	}
+	payload := trialCacheKeyPayload{
+		Version:      "trial-cache-v1",
+		CommitSHA:    commitSHA,
+		Provider:     cand.Provider,
+		Endpoint:     strings.TrimRight(strings.TrimSpace(cand.Endpoint), "/"),
+		Model:        cand.Model,
+		SystemPrompt: cand.ResolvedSystemPrompt,
+		Format:       cand.Format,
+		MaxTokens:    cand.MaxTokens,
+		Think:        thinkStr,
+		Temperature:  "0",
+		UserPrompt:   userPrompt,
+		ContextFiles: ctxDigests,
+		Grader:       task.Grader,
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), nil
+}
+
 func buildScheduleGroups(waves []candidateWave) []scheduleGroup {
 	var groups []scheduleGroup
 	for _, w := range waves {
@@ -175,6 +256,9 @@ func buildScheduleGroups(waves []candidateWave) []scheduleGroup {
 func Run(ctx context.Context, s *suite.Suite, opts Options) (*RunReport, error) {
 	if s == nil {
 		return nil, fmt.Errorf("suite is required")
+	}
+	if len(s.Candidates) == 0 || len(s.Tasks) == 0 {
+		return nil, fmt.Errorf("suite must contain at least one candidate and one task")
 	}
 	if opts.Store == nil {
 		return nil, fmt.Errorf("store is required")
@@ -385,6 +469,10 @@ func Run(ctx context.Context, s *suite.Suite, opts Options) (*RunReport, error) 
 		return nil, fmt.Errorf("create run: %w", err)
 	}
 
+	initialAttempts := attempts
+	if opts.FailFastAttempts && attempts > 1 {
+		initialAttempts = 1
+	}
 	totalJobs := len(s.Tasks) * len(s.Candidates) * attempts
 	waves := make([]candidateWave, len(s.Candidates))
 	for i, cand := range s.Candidates {
@@ -396,9 +484,9 @@ func Run(ctx context.Context, s *suite.Suite, opts Options) (*RunReport, error) 
 			}
 			fmt.Fprintf(opts.ProgressWriter, "  [SKIP] candidate=%-20s preflight failed: %v\n", cand.ID, reason)
 		}
-		waveJobs := make([]trialJob, 0, len(s.Tasks)*attempts)
+		waveJobs := make([]trialJob, 0, len(s.Tasks)*initialAttempts)
 		for _, task := range s.Tasks {
-			for a := 1; a <= attempts; a++ {
+			for a := 1; a <= initialAttempts; a++ {
 				waveJobs = append(waveJobs, trialJob{task: task, candidate: cand, attempt: a, state: cs})
 			}
 		}
@@ -411,10 +499,13 @@ func Run(ctx context.Context, s *suite.Suite, opts Options) (*RunReport, error) 
 		recordErr error
 	)
 
-	runOneJob := func(j trialJob) {
+	runOneJob := func(j trialJob) store.TrialResult {
 		tr := executeTrial(ctx, trialEnv{
 			runID:        runID,
 			suite:        s,
+			store:        opts.Store,
+			commitSHA:    commitSHA,
+			useCache:     opts.Cache,
 			snapshotDir:  snapshotDir,
 			contextCache: contextCache,
 			job:          j,
@@ -440,21 +531,26 @@ func Run(ctx context.Context, s *suite.Suite, opts Options) (*RunReport, error) 
 			if !tr.Passed {
 				mark = "FAIL"
 			}
-			fmt.Fprintf(opts.ProgressWriter, "  [%s] candidate=%-20s task=%-18s attempt=%d dur=%dms inf=%dms grade=%dms diff=%d\n",
-				mark, tr.CandidateID, tr.TaskID, tr.Attempt, tr.Duration.Milliseconds(), tr.InferenceDuration.Milliseconds(), tr.GradeDuration.Milliseconds(), tr.DiffLines)
+			cachedTag := ""
+			if tr.Cached {
+				cachedTag = " cached=true"
+			}
+			fmt.Fprintf(opts.ProgressWriter, "  [%s] candidate=%-20s task=%-18s attempt=%d dur=%dms inf=%dms grade=%dms diff=%d%s\n",
+				mark, tr.CandidateID, tr.TaskID, tr.Attempt, tr.Duration.Milliseconds(), tr.InferenceDuration.Milliseconds(), tr.GradeDuration.Milliseconds(), tr.DiffLines, cachedTag)
 		}
 		mu.Unlock()
+		return tr
 	}
 
 	for _, group := range buildScheduleGroups(waves) {
 		if ctx.Err() != nil {
 			break
 		}
+		groupWorkers := workers
 		if group.localBarrier {
-			runLocalBarrierWave(ctx, group.waves[0], runOneJob)
-		} else {
-			runNonLocalGroup(ctx, group.waves, workers, runOneJob)
+			groupWorkers = group.waves[0].state.maxWorkers
 		}
+		runWaveGroup(ctx, group.waves, groupWorkers, attempts, opts.FailFastAttempts, runOneJob)
 	}
 
 	passed := 0
@@ -489,40 +585,7 @@ func Run(ctx context.Context, s *suite.Suite, opts Options) (*RunReport, error) 
 	}, nil
 }
 
-func runLocalBarrierWave(ctx context.Context, wave candidateWave, runOneJob func(trialJob)) {
-	if len(wave.jobs) == 0 || ctx.Err() != nil {
-		return
-	}
-	workerCount := wave.state.maxWorkers
-	if workerCount > len(wave.jobs) {
-		workerCount = len(wave.jobs)
-	}
-	if workerCount < 1 {
-		workerCount = 1
-	}
-	jobCh := make(chan trialJob, len(wave.jobs))
-	for _, j := range wave.jobs {
-		jobCh <- j
-	}
-	close(jobCh)
-
-	var wg sync.WaitGroup
-	for w := 0; w < workerCount; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := range jobCh {
-				if ctx.Err() != nil {
-					return
-				}
-				runOneJob(j)
-			}
-		}()
-	}
-	wg.Wait()
-}
-
-func runNonLocalGroup(ctx context.Context, waves []candidateWave, globalWorkers int, runOneJob func(trialJob)) {
+func runWaveGroup(ctx context.Context, waves []candidateWave, groupWorkers, maxAttempts int, failFastAttempts bool, runOneJob func(trialJob) store.TrialResult) {
 	var remaining []trialJob
 	for _, w := range waves {
 		remaining = append(remaining, w.jobs...)
@@ -530,8 +593,8 @@ func runNonLocalGroup(ctx context.Context, waves []candidateWave, globalWorkers 
 	if len(remaining) == 0 || ctx.Err() != nil {
 		return
 	}
-	if globalWorkers < 1 {
-		globalWorkers = 1
+	if groupWorkers < 1 {
+		groupWorkers = 1
 	}
 
 	var (
@@ -548,16 +611,21 @@ func runNonLocalGroup(ctx context.Context, waves []candidateWave, globalWorkers 
 	})
 	defer stopWake()
 
-	for len(remaining) > 0 {
+	for {
 		mu.Lock()
 		pickedIdx := -1
-		for pickedIdx < 0 {
+		for {
 			if ctx.Err() != nil {
 				mu.Unlock()
 				wg.Wait()
 				return
 			}
-			if totalInFlight < globalWorkers {
+			if len(remaining) == 0 && totalInFlight == 0 {
+				mu.Unlock()
+				wg.Wait()
+				return
+			}
+			if totalInFlight < groupWorkers {
 				for i, j := range remaining {
 					if inFlight[j.state] < j.state.maxWorkers {
 						pickedIdx = i
@@ -565,9 +633,10 @@ func runNonLocalGroup(ctx context.Context, waves []candidateWave, globalWorkers 
 					}
 				}
 			}
-			if pickedIdx < 0 {
-				cond.Wait()
+			if pickedIdx >= 0 {
+				break
 			}
+			cond.Wait()
 		}
 		picked := remaining[pickedIdx]
 		remaining = append(remaining[:pickedIdx], remaining[pickedIdx+1:]...)
@@ -578,20 +647,29 @@ func runNonLocalGroup(ctx context.Context, waves []candidateWave, globalWorkers 
 		wg.Add(1)
 		go func(j trialJob) {
 			defer wg.Done()
+			var (
+				tr  store.TrialResult
+				ran bool
+			)
 			defer func() {
 				mu.Lock()
 				totalInFlight--
 				inFlight[j.state]--
-				cond.Signal()
+				if failFastAttempts && maxAttempts > 1 && ran && tr.Passed && j.attempt < maxAttempts && ctx.Err() == nil {
+					next := j
+					next.attempt = j.attempt + 1
+					remaining = append(remaining, next)
+				}
+				cond.Broadcast()
 				mu.Unlock()
 			}()
 			if ctx.Err() != nil {
 				return
 			}
-			runOneJob(j)
+			tr = runOneJob(j)
+			ran = true
 		}(picked)
 	}
-	wg.Wait()
 }
 
 type cachedContextFile struct {
@@ -734,6 +812,9 @@ func readContextFileConfined(root *os.Root, cleanRel string) ([]byte, error) {
 type trialEnv struct {
 	runID        string
 	suite        *suite.Suite
+	store        *store.Store
+	commitSHA    string
+	useCache     bool
 	snapshotDir  string
 	contextCache map[string]cachedContextFile
 	job          trialJob
@@ -806,6 +887,7 @@ func executeTrial(parentCtx context.Context, env trialEnv) store.TrialResult {
 		cleanDir  string
 		patch     []byte
 		rawOutput string
+		cacheKey  string
 	)
 	defer func() {
 		if cleanDir != "" {
@@ -897,6 +979,25 @@ func executeTrial(parentCtx context.Context, env trialEnv) store.TrialResult {
 			tr.FailureReason = fmt.Sprintf("build prompt context: %v", err)
 			return tr
 		}
+		if env.useCache && env.store != nil && IsCacheEligible(env.job.candidate) {
+			if key, kErr := ComputeTrialCacheKey(env.commitSHA, env.job.candidate, env.job.task, userPrompt, env.contextCache); kErr == nil {
+				cacheKey = key
+				if cached, hit, gErr := env.store.GetTrialCache(cacheKey); gErr == nil && hit {
+					tr.Duration = time.Since(start)
+					tr.InferenceDuration = 0
+					tr.GradeDuration = 0
+					tr.Passed = cached.Passed
+					tr.ExitCode = cached.ExitCode
+					tr.PromptTokens = cached.PromptTokens
+					tr.OutputTokens = cached.OutputTokens
+					tr.DiffLines = cached.DiffLines
+					tr.FailureReason = cached.FailureReason
+					tr.DiffExcerpt = cached.DiffExcerpt
+					tr.Cached = true
+					return tr
+				}
+			}
+		}
 		apiKey := ""
 		if env.job.candidate.LocksmithKey != "" {
 			apiKey = env.leases.Get(env.job.candidate.LocksmithKey)
@@ -938,7 +1039,10 @@ func executeTrial(parentCtx context.Context, env trialEnv) store.TrialResult {
 		}
 	}
 
-	var verdict *grader.GradeVerdict
+	var (
+		verdict  *grader.GradeVerdict
+		gradeErr error
+	)
 	if env.job.task.Grader.Type == "command" && len(bytes.TrimSpace(patch)) > 0 {
 		if cleanDir == "" {
 			var err error
@@ -957,12 +1061,12 @@ func executeTrial(parentCtx context.Context, env trialEnv) store.TrialResult {
 			return tr
 		}
 		gradeStart := time.Now()
-		verdict, _ = env.grader.Grade(trialCtx, cleanDir, patch, rawOutput, env.job.task.Grader)
+		verdict, gradeErr = env.grader.Grade(trialCtx, cleanDir, patch, rawOutput, env.job.task.Grader)
 		tr.GradeDuration = time.Since(gradeStart)
 		releaseSlot()
 	} else {
 		gradeStart := time.Now()
-		verdict, _ = env.grader.Grade(trialCtx, cleanDir, patch, rawOutput, env.job.task.Grader)
+		verdict, gradeErr = env.grader.Grade(trialCtx, cleanDir, patch, rawOutput, env.job.task.Grader)
 		tr.GradeDuration = time.Since(gradeStart)
 	}
 
@@ -972,6 +1076,22 @@ func executeTrial(parentCtx context.Context, env trialEnv) store.TrialResult {
 	tr.DiffLines = verdict.DiffLines
 	tr.FailureReason = verdict.FailureReason
 	tr.DiffExcerpt = string(patch)
+
+	if cacheKey != "" && env.store != nil && gradeErr == nil && verdict != nil && !verdict.TimedOut && parentCtx.Err() == nil && trialCtx.Err() == nil {
+		_ = env.store.PutTrialCache(store.TrialCacheEntry{
+			CacheKey:      cacheKey,
+			CandidateID:   env.job.candidate.ID,
+			TaskID:        env.job.task.ID,
+			CommitSHA:     env.commitSHA,
+			Passed:        tr.Passed,
+			ExitCode:      tr.ExitCode,
+			PromptTokens:  tr.PromptTokens,
+			OutputTokens:  tr.OutputTokens,
+			DiffLines:     tr.DiffLines,
+			FailureReason: tr.FailureReason,
+			DiffExcerpt:   tr.DiffExcerpt,
+		}, env.extraSecrets...)
+	}
 
 	if !verdict.Passed || env.traceAll {
 		maybeWriteTrace(env, &tr, verdict)
