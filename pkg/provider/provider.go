@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/bonjoski/ardent/pkg/suite"
@@ -23,6 +25,8 @@ import (
 const (
 	// MaxResponseBytes caps model API responses at 4 MiB to defend against DoS payloads.
 	MaxResponseBytes int64 = 4 * 1024 * 1024
+	// PreflightTimeout caps upfront provider reachability probes.
+	PreflightTimeout = 3 * time.Second
 )
 
 var (
@@ -36,6 +40,10 @@ type GenerateRequest struct {
 	UserPrompt   string
 	Temperature  *float64
 	APIKey       string
+	MaxTokens    int
+	Think        *bool
+	Format       string
+	KeepAlive    string
 }
 
 // GenerateResponse captures the model text output and token accounting.
@@ -51,6 +59,58 @@ type Client interface {
 	Generate(ctx context.Context, req GenerateRequest) (*GenerateResponse, error)
 }
 
+// Preflighter is optionally implemented by providers supporting fast upfront reachability checks.
+type Preflighter interface {
+	Preflight(ctx context.Context, model string) error
+}
+
+// IsTransportError reports whether err represents a dial, DNS, TLS, reset, or SSRF transport
+// failure rather than an HTTP status error, decode error, or caller cancellation.
+func IsTransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, ErrSSRFBlocked) {
+		return true
+	}
+	var netOpErr *net.OpError
+	if errors.As(err, &netOpErr) {
+		return true
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	var tlsRecordErr tls.RecordHeaderError
+	if errors.As(err, &tlsRecordErr) {
+		return true
+	}
+	var certUnknownErr x509.UnknownAuthorityError
+	if errors.As(err, &certUnknownErr) {
+		return true
+	}
+	var certInvalidErr x509.CertificateInvalidError
+	if errors.As(err, &certInvalidErr) {
+		return true
+	}
+	var certHostErr x509.HostnameError
+	if errors.As(err, &certHostErr) {
+		return true
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) {
+		return true
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EHOSTUNREACH) || errors.Is(err, syscall.ENETUNREACH) ||
+		errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	return false
+}
+
 // NewLoopbackHTTPClient returns an HTTP client whose DialContext enforces pre-dial loopback IP pinning
 // (blocking DNS rebinding, external hosts, IPv4-mapped non-loopback IPv6, redirects, and env proxies).
 func NewLoopbackHTTPClient(timeout time.Duration) *http.Client {
@@ -62,6 +122,7 @@ func NewLoopbackHTTPClient(timeout time.Duration) *http.Client {
 		},
 		ForceAttemptHTTP2:     false,
 		MaxIdleConns:          8,
+		MaxIdleConnsPerHost:   8,
 		IdleConnTimeout:       30 * time.Second,
 		ResponseHeaderTimeout: timeout,
 	}
@@ -94,6 +155,7 @@ func NewRemoteHTTPClient(timeout time.Duration) *http.Client {
 		},
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          8,
+		MaxIdleConnsPerHost:   8,
 		IdleConnTimeout:       30 * time.Second,
 		ResponseHeaderTimeout: timeout,
 	}
@@ -122,7 +184,7 @@ func dialPinned(ctx context.Context, dialer *net.Dialer, network, addr string, r
 	} else {
 		ips, err = net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 		if err != nil {
-			return nil, fmt.Errorf("%w: DNS lookup %q failed: %v", ErrSSRFBlocked, host, err)
+			return nil, fmt.Errorf("%w: DNS lookup %q failed: %w", ErrSSRFBlocked, host, err)
 		}
 	}
 	if len(ips) == 0 {
@@ -180,6 +242,78 @@ func NewOllamaClient(endpoint string, timeout time.Duration) (*OllamaClient, err
 	}, nil
 }
 
+// CloseIdleConnections releases idle keep-alive connections held by the underlying HTTP client.
+func (c *OllamaClient) CloseIdleConnections() {
+	if c != nil && c.HTTP != nil {
+		c.HTTP.CloseIdleConnections()
+	}
+}
+
+// Preflight checks loopback Ollama reachability via GET /api/tags and verifies model presence
+// when the server returns a models array.
+func (c *OllamaClient) Preflight(ctx context.Context, model string) error {
+	if c == nil || c.HTTP == nil {
+		return errors.New("ollama preflight: HTTP client is nil")
+	}
+	pfCtx, cancel := context.WithTimeout(ctx, PreflightTimeout)
+	defer cancel()
+
+	httpReq, err := http.NewRequestWithContext(pfCtx, http.MethodGet, c.Endpoint+"/api/tags", nil)
+	if err != nil {
+		return fmt.Errorf("ollama preflight request: %w", err)
+	}
+	resp, err := c.HTTP.Do(httpReq)
+	if err != nil {
+		return fmt.Errorf("ollama preflight: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return fmt.Errorf("%w: ollama preflight redirect HTTP %d refused", ErrSSRFBlocked, resp.StatusCode)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("ollama preflight HTTP %d", resp.StatusCode)
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBytes+1))
+	if err != nil {
+		return fmt.Errorf("ollama preflight read: %w", err)
+	}
+	if int64(len(raw)) > MaxResponseBytes {
+		return fmt.Errorf("ollama preflight response exceeded %d byte cap", MaxResponseBytes)
+	}
+
+	var parsed struct {
+		Models []struct {
+			Name  string `json:"name"`
+			Model string `json:"model"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return fmt.Errorf("decode ollama preflight /api/tags: %w", err)
+	}
+	want := strings.TrimSpace(model)
+	if want != "" && parsed.Models != nil {
+		for _, m := range parsed.Models {
+			if ollamaModelMatches(m.Name, want) || ollamaModelMatches(m.Model, want) {
+				return nil
+			}
+		}
+		return fmt.Errorf("ollama preflight: model %q not found in /api/tags (%d models available)", want, len(parsed.Models))
+	}
+	return nil
+}
+
+func ollamaModelMatches(have, want string) bool {
+	if have == "" {
+		return false
+	}
+	if have == want {
+		return true
+	}
+	return !strings.Contains(want, ":") && have == want+":latest"
+}
+
 // Generate invokes Ollama /api/chat (stream=false).
 func (c *OllamaClient) Generate(ctx context.Context, req GenerateRequest) (*GenerateResponse, error) {
 	type msg struct {
@@ -197,8 +331,33 @@ func (c *OllamaClient) Generate(ctx context.Context, req GenerateRequest) (*Gene
 		"messages": msgs,
 		"stream":   false,
 	}
+	options := map[string]any{}
 	if req.Temperature != nil {
-		payload["options"] = map[string]any{"temperature": *req.Temperature}
+		options["temperature"] = *req.Temperature
+	}
+	if req.MaxTokens > 0 {
+		options["num_predict"] = req.MaxTokens
+	}
+	if len(options) > 0 {
+		payload["options"] = options
+	}
+	if req.Format == "json" {
+		payload["format"] = "json"
+	}
+	if req.Think != nil {
+		payload["think"] = *req.Think
+	}
+	if req.KeepAlive != "" {
+		// Ollama's Duration.UnmarshalJSON parses unitless integers (0, -1) as numbers,
+		// whereas quoted "-1" fails time.ParseDuration with "missing unit".
+		switch req.KeepAlive {
+		case "0":
+			payload["keep_alive"] = 0
+		case "-1":
+			payload["keep_alive"] = -1
+		default:
+			payload["keep_alive"] = req.KeepAlive
+		}
 	}
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
@@ -275,6 +434,54 @@ func NewOpenAICompatClient(endpoint string, timeout time.Duration) (*OpenAICompa
 	}, nil
 }
 
+// CloseIdleConnections releases idle keep-alive connections held by the underlying HTTP client.
+func (c *OpenAICompatClient) CloseIdleConnections() {
+	if c != nil && c.HTTP != nil {
+		c.HTTP.CloseIdleConnections()
+	}
+}
+
+func openaiModelsEndpoint(base string) string {
+	endpoint := strings.TrimRight(base, "/")
+	if strings.HasSuffix(endpoint, "/v1/chat/completions") {
+		return strings.TrimSuffix(endpoint, "/chat/completions") + "/models"
+	}
+	if strings.HasSuffix(endpoint, "/v1") {
+		return endpoint + "/models"
+	}
+	return endpoint + "/v1/models"
+}
+
+// Preflight checks OpenAI-compatible/MLX reachability via GET /v1/models on the pinned client.
+// Auth-required responses (401/403) and non-3xx/non-5xx HTTP statuses confirm reachability
+// without transmitting API credentials; redirects (3xx), 5xx, and transport/dial failures fail closed.
+func (c *OpenAICompatClient) Preflight(ctx context.Context, _ string) error {
+	if c == nil || c.HTTP == nil {
+		return errors.New("openai-compat preflight: HTTP client is nil")
+	}
+	pfCtx, cancel := context.WithTimeout(ctx, PreflightTimeout)
+	defer cancel()
+
+	httpReq, err := http.NewRequestWithContext(pfCtx, http.MethodGet, openaiModelsEndpoint(c.Endpoint), nil)
+	if err != nil {
+		return fmt.Errorf("openai-compat preflight request: %w", err)
+	}
+	resp, err := c.HTTP.Do(httpReq)
+	if err != nil {
+		return fmt.Errorf("openai-compat preflight: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return fmt.Errorf("%w: openai-compat preflight redirect HTTP %d refused", ErrSSRFBlocked, resp.StatusCode)
+	}
+	if resp.StatusCode >= 500 {
+		return fmt.Errorf("openai-compat preflight HTTP %d", resp.StatusCode)
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, MaxResponseBytes))
+	return nil
+}
+
 // Generate invokes /v1/chat/completions.
 func (c *OpenAICompatClient) Generate(ctx context.Context, req GenerateRequest) (*GenerateResponse, error) {
 	type msg struct {
@@ -294,6 +501,12 @@ func (c *OpenAICompatClient) Generate(ctx context.Context, req GenerateRequest) 
 	}
 	if req.Temperature != nil {
 		payload["temperature"] = *req.Temperature
+	}
+	if req.Format == "json" {
+		payload["response_format"] = map[string]string{"type": "json_object"}
+	}
+	if req.MaxTokens > 0 {
+		payload["max_tokens"] = req.MaxTokens
 	}
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {

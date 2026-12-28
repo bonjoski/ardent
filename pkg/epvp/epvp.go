@@ -218,6 +218,9 @@ func (p Policy) EnforceSuite(s *suite.Suite, workersOverride, attemptsOverride, 
 	}
 
 	for _, c := range s.Candidates {
+		if c.Workers > p.MaxParallelWorkers {
+			return fmt.Errorf("%w: candidate %q workers=%d exceeds policy max_parallel_workers=%d", ErrPolicyViolation, c.ID, c.Workers, p.MaxParallelWorkers)
+		}
 		if !p.AllowNetworkEgress && c.Provider == "openai-compat" {
 			u, err := url.Parse(c.Endpoint)
 			if err != nil || !suite.IsExplicitLoopbackHost(u.Hostname()) {

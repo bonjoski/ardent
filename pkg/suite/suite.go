@@ -35,6 +35,8 @@ const (
 	MaxAllowedDiffLines = 10000
 	// MaxAttempts caps pass@k attempts per (task, candidate).
 	MaxAttempts = 50
+	// MaxCandidateTokens caps per-candidate max_tokens / num_predict.
+	MaxCandidateTokens = 32768
 
 	DefaultOllamaEndpoint = "http://127.0.0.1:11434"
 	DefaultMLXEndpoint    = "http://127.0.0.1:8080"
@@ -46,6 +48,7 @@ var (
 	gitRefRe       = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._/^~-]{0,127}$`)
 	locksmithKeyRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
 	bareBinRe      = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+	keepAliveRe    = regexp.MustCompile(`^(?:0|-1|[0-9]{1,5}(?:s|m|h))$`)
 
 	// AllowedGraderBinaries is a strict default-deny allowlist of canonical test/lint runners.
 	// Shell interpreters (sh, bash, zsh, env, etc.) and arbitrary command runners (make, bare node) are forbidden.
@@ -173,6 +176,11 @@ type Candidate struct {
 	LocksmithKey string   `yaml:"locksmith_key,omitempty" json:"locksmith_key,omitempty"`
 	AgentCmd     []string `yaml:"agent_cmd,omitempty" json:"agent_cmd,omitempty"`
 	Temperature  *float64 `yaml:"temperature,omitempty" json:"temperature,omitempty"`
+	Workers      int      `yaml:"workers,omitempty" json:"workers,omitempty"`
+	MaxTokens    int      `yaml:"max_tokens,omitempty" json:"max_tokens,omitempty"`
+	Think        *bool    `yaml:"think,omitempty" json:"think,omitempty"`
+	Format       string   `yaml:"format,omitempty" json:"format,omitempty"`
+	KeepAlive    string   `yaml:"keep_alive,omitempty" json:"keep_alive,omitempty"`
 
 	// ResolvedSystemPrompt holds the merged inline + prompt_file content after Load/Validate.
 	ResolvedSystemPrompt string `yaml:"-" json:"-"`
@@ -339,6 +347,20 @@ func (s *Suite) validateCandidates() error {
 		}
 		if c.Temperature != nil && (*c.Temperature < 0 || *c.Temperature > 2) {
 			return fmt.Errorf("%w: candidate %q temperature must be in [0, 2]", ErrValidation, c.ID)
+		}
+		if c.Workers != 0 && (c.Workers < 1 || c.Workers > MaxWorkers) {
+			return fmt.Errorf("%w: candidate %q workers=%d out of range [1..%d]", ErrValidation, c.ID, c.Workers, MaxWorkers)
+		}
+		if c.MaxTokens != 0 && (c.MaxTokens < 1 || c.MaxTokens > MaxCandidateTokens) {
+			return fmt.Errorf("%w: candidate %q max_tokens=%d out of range [1..%d]", ErrValidation, c.ID, c.MaxTokens, MaxCandidateTokens)
+		}
+		switch c.Format {
+		case "", "json", "none":
+		default:
+			return fmt.Errorf("%w: candidate %q unsupported format %q (allowed: json, none)", ErrValidation, c.ID, c.Format)
+		}
+		if c.KeepAlive != "" && !keepAliveRe.MatchString(c.KeepAlive) {
+			return fmt.Errorf("%w: candidate %q invalid keep_alive %q", ErrValidation, c.ID, c.KeepAlive)
 		}
 		if err := resolveCandidatePrompt(c, s.BaseDir); err != nil {
 			return err

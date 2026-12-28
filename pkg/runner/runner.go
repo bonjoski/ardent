@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bonjoski/ardent/pkg/grader"
@@ -22,6 +24,8 @@ import (
 const (
 	// MaxContextFileBytes caps each context_files entry injected into direct-LLM prompts.
 	MaxContextFileBytes int64 = 128 * 1024
+	// TransportCircuitThreshold is the number of consecutive transport errors before a candidate fails fast.
+	TransportCircuitThreshold int32 = 3
 )
 
 // Options configures one matrix benchmark run.
@@ -51,6 +55,117 @@ type trialJob struct {
 	task      suite.Task
 	candidate suite.Candidate
 	attempt   int
+	state     *candidateState
+}
+
+type transportCircuitBreaker struct {
+	threshold int32
+	consec    atomic.Int32
+	open      atomic.Bool
+
+	mu      sync.Mutex
+	openErr error
+}
+
+func newTransportCircuitBreaker(threshold int32) *transportCircuitBreaker {
+	return &transportCircuitBreaker{threshold: threshold}
+}
+
+func (cb *transportCircuitBreaker) isOpen() (bool, error) {
+	if cb == nil || !cb.open.Load() {
+		return false, nil
+	}
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	return true, cb.openErr
+}
+
+func (cb *transportCircuitBreaker) recordReachable() {
+	if cb == nil || cb.open.Load() {
+		return
+	}
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	if !cb.open.Load() {
+		cb.consec.Store(0)
+	}
+}
+
+func (cb *transportCircuitBreaker) recordTransportErr(err error) {
+	if cb == nil || err == nil || cb.open.Load() {
+		return
+	}
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	if cb.open.Load() {
+		return
+	}
+	if cb.consec.Add(1) >= cb.threshold {
+		cb.openErr = err
+		cb.open.Store(true)
+	}
+}
+
+type candidateState struct {
+	candidate    suite.Candidate
+	client       provider.Client
+	initErr      error
+	preflightErr error
+	breaker      *transportCircuitBreaker
+	maxWorkers   int
+}
+
+type candidateWave struct {
+	state *candidateState
+	jobs  []trialJob
+}
+
+type scheduleGroup struct {
+	localBarrier bool
+	waves        []candidateWave
+}
+
+func isLocalGPUProvider(providerName string) bool {
+	return providerName == "ollama" || providerName == "mlx"
+}
+
+func effectiveCandidateWorkers(c suite.Candidate, globalWorkers int) int {
+	w := globalWorkers
+	if c.Workers > 0 && c.Workers < w {
+		w = c.Workers
+	}
+	if w < 1 {
+		w = 1
+	}
+	if w > suite.MaxWorkers {
+		w = suite.MaxWorkers
+	}
+	return w
+}
+
+func closeClientIdleConns(c provider.Client) {
+	if closer, ok := c.(interface{ CloseIdleConnections() }); ok && closer != nil {
+		closer.CloseIdleConnections()
+	}
+}
+
+func buildScheduleGroups(waves []candidateWave) []scheduleGroup {
+	var groups []scheduleGroup
+	for _, w := range waves {
+		if len(w.jobs) == 0 {
+			continue
+		}
+		if isLocalGPUProvider(w.state.candidate.Provider) {
+			groups = append(groups, scheduleGroup{localBarrier: true, waves: []candidateWave{w}})
+			continue
+		}
+		if len(groups) > 0 && !groups[len(groups)-1].localBarrier {
+			groups[len(groups)-1].waves = append(groups[len(groups)-1].waves, w)
+			continue
+		}
+		groups = append(groups, scheduleGroup{localBarrier: false, waves: []candidateWave{w}})
+	}
+	return groups
 }
 
 // Run executes the full (Tasks x Candidates x Attempts) matrix with bounded concurrency,
@@ -94,23 +209,6 @@ func Run(ctx context.Context, s *suite.Suite, opts Options) (*RunReport, error) 
 		attempts = opts.Attempts
 	}
 
-	// Amortize Locksmith lookups once upfront before spawning workers (zero mid-matrix stalls).
-	leases := provider.NewLeaseCache(opts.SecretFetcher)
-	defer leases.Zeroize()
-
-	var keys []string
-	for _, c := range s.Candidates {
-		if c.LocksmithKey != "" {
-			keys = append(keys, c.LocksmithKey)
-		}
-	}
-	if len(keys) > 0 {
-		if err := leases.Prefetch(ctx, keys); err != nil {
-			return nil, fmt.Errorf("amortized locksmith prefetch failed: %w", err)
-		}
-	}
-	extraSecrets := leases.Secrets()
-
 	slotPool, err := sandbox.NewSlotPool(opts.SlotDir, workers)
 	if err != nil {
 		return nil, fmt.Errorf("init vm slot pool: %w", err)
@@ -131,6 +229,74 @@ func Run(ctx context.Context, s *suite.Suite, opts Options) (*RunReport, error) 
 		clientFactory = defaultClientFactory
 	}
 
+	// Build one persistent provider client per non-agent candidate and run fast upfront Preflight()
+	// BEFORE Locksmith prefetch so unreachable endpoints never trigger biometric prompts or DB pollution.
+	timeoutDur := time.Duration(timeoutSec) * time.Second
+	candStates := make([]*candidateState, len(s.Candidates))
+	defer func() {
+		for _, cs := range candStates {
+			if cs != nil && cs.client != nil {
+				closeClientIdleConns(cs.client)
+			}
+		}
+	}()
+
+	reachableCount := 0
+	var preflightFailures []string
+	for i, cand := range s.Candidates {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		cs := &candidateState{
+			candidate:  cand,
+			breaker:    newTransportCircuitBreaker(TransportCircuitThreshold),
+			maxWorkers: effectiveCandidateWorkers(cand, workers),
+		}
+		candStates[i] = cs
+		if cand.Provider == "agent" {
+			reachableCount++
+			continue
+		}
+		client, err := clientFactory(cand, timeoutDur)
+		if err != nil {
+			cs.initErr = err
+			preflightFailures = append(preflightFailures, fmt.Sprintf("%s: init failed: %v", cand.ID, err))
+			continue
+		}
+		cs.client = client
+		if pf, ok := client.(provider.Preflighter); ok {
+			if err := pf.Preflight(ctx, cand.Model); err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				cs.preflightErr = err
+				preflightFailures = append(preflightFailures, fmt.Sprintf("%s: %v", cand.ID, err))
+				continue
+			}
+		}
+		reachableCount++
+	}
+	if reachableCount == 0 {
+		return nil, fmt.Errorf("preflight failed for all candidates: %s", strings.Join(preflightFailures, "; "))
+	}
+
+	// Amortize Locksmith lookups strictly for reachable candidates before spawning workers (zero mid-matrix stalls).
+	leases := provider.NewLeaseCache(opts.SecretFetcher)
+	defer leases.Zeroize()
+
+	var keys []string
+	for _, cs := range candStates {
+		if cs != nil && cs.initErr == nil && cs.preflightErr == nil && cs.candidate.LocksmithKey != "" {
+			keys = append(keys, cs.candidate.LocksmithKey)
+		}
+	}
+	if len(keys) > 0 {
+		if err := leases.Prefetch(ctx, keys); err != nil {
+			return nil, fmt.Errorf("amortized locksmith prefetch failed: %w", err)
+		}
+	}
+	extraSecrets := leases.Secrets()
+
 	runID := store.NewRunID()
 	runHeader := store.Run{
 		RunID:     runID,
@@ -145,75 +311,75 @@ func Run(ctx context.Context, s *suite.Suite, opts Options) (*RunReport, error) 
 		return nil, fmt.Errorf("create run: %w", err)
 	}
 
-	jobs := make([]trialJob, 0, len(s.Tasks)*len(s.Candidates)*attempts)
-	for _, cand := range s.Candidates {
+	totalJobs := len(s.Tasks) * len(s.Candidates) * attempts
+	waves := make([]candidateWave, len(s.Candidates))
+	for i, cand := range s.Candidates {
+		cs := candStates[i]
+		if opts.ProgressWriter != nil && (cs.initErr != nil || cs.preflightErr != nil) {
+			reason := cs.preflightErr
+			if cs.initErr != nil {
+				reason = cs.initErr
+			}
+			fmt.Fprintf(opts.ProgressWriter, "  [SKIP] candidate=%-20s preflight failed: %v\n", cand.ID, reason)
+		}
+		waveJobs := make([]trialJob, 0, len(s.Tasks)*attempts)
 		for _, task := range s.Tasks {
 			for a := 1; a <= attempts; a++ {
-				jobs = append(jobs, trialJob{task: task, candidate: cand, attempt: a})
+				waveJobs = append(waveJobs, trialJob{task: task, candidate: cand, attempt: a, state: cs})
 			}
 		}
+		waves[i] = candidateWave{state: cs, jobs: waveJobs}
 	}
-
-	jobCh := make(chan trialJob, len(jobs))
-	for _, j := range jobs {
-		jobCh <- j
-	}
-	close(jobCh)
 
 	var (
 		mu        sync.Mutex
-		results   = make([]store.TrialResult, 0, len(jobs))
+		results   = make([]store.TrialResult, 0, totalJobs)
 		recordErr error
-		wg        sync.WaitGroup
 	)
 
-	workerCount := workers
-	if workerCount > len(jobs) {
-		workerCount = len(jobs)
-	}
-	if workerCount < 1 {
-		workerCount = 1
-	}
+	runOneJob := func(j trialJob) {
+		tr := executeTrial(ctx, trialEnv{
+			runID:        runID,
+			suite:        s,
+			job:          j,
+			candState:    j.state,
+			timeout:      timeoutDur,
+			slotPool:     slotPool,
+			grader:       graderImpl,
+			agentExec:    agentExec,
+			leases:       leases,
+			extraSecrets: extraSecrets,
+			traceDir:     opts.TraceDir,
+			traceAll:     opts.TraceAll,
+		})
+		recErr := opts.Store.RecordTrial(tr, extraSecrets...)
 
-	for w := 0; w < workerCount; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := range jobCh {
-				tr := executeTrial(ctx, trialEnv{
-					runID:         runID,
-					suite:         s,
-					job:           j,
-					timeout:       time.Duration(timeoutSec) * time.Second,
-					slotPool:      slotPool,
-					grader:        graderImpl,
-					agentExec:     agentExec,
-					clientFactory: clientFactory,
-					leases:        leases,
-					extraSecrets:  extraSecrets,
-					traceDir:      opts.TraceDir,
-					traceAll:      opts.TraceAll,
-				})
-				recErr := opts.Store.RecordTrial(tr, extraSecrets...)
-
-				mu.Lock()
-				if recErr != nil && recordErr == nil {
-					recordErr = fmt.Errorf("record trial (%s/%s#%d): %w", tr.CandidateID, tr.TaskID, tr.Attempt, recErr)
-				}
-				results = append(results, tr)
-				if opts.ProgressWriter != nil {
-					mark := "PASS"
-					if !tr.Passed {
-						mark = "FAIL"
-					}
-					fmt.Fprintf(opts.ProgressWriter, "  [%s] candidate=%-20s task=%-18s attempt=%d dur=%dms diff=%d\n",
-						mark, tr.CandidateID, tr.TaskID, tr.Attempt, tr.Duration.Milliseconds(), tr.DiffLines)
-				}
-				mu.Unlock()
+		mu.Lock()
+		if recErr != nil && recordErr == nil {
+			recordErr = fmt.Errorf("record trial (%s/%s#%d): %w", tr.CandidateID, tr.TaskID, tr.Attempt, recErr)
+		}
+		results = append(results, tr)
+		if opts.ProgressWriter != nil {
+			mark := "PASS"
+			if !tr.Passed {
+				mark = "FAIL"
 			}
-		}()
+			fmt.Fprintf(opts.ProgressWriter, "  [%s] candidate=%-20s task=%-18s attempt=%d dur=%dms diff=%d\n",
+				mark, tr.CandidateID, tr.TaskID, tr.Attempt, tr.Duration.Milliseconds(), tr.DiffLines)
+		}
+		mu.Unlock()
 	}
-	wg.Wait()
+
+	for _, group := range buildScheduleGroups(waves) {
+		if ctx.Err() != nil {
+			break
+		}
+		if group.localBarrier {
+			runLocalBarrierWave(ctx, group.waves[0], runOneJob)
+		} else {
+			runNonLocalGroup(ctx, group.waves, workers, runOneJob)
+		}
+	}
 
 	passed := 0
 	for _, tr := range results {
@@ -247,19 +413,124 @@ func Run(ctx context.Context, s *suite.Suite, opts Options) (*RunReport, error) 
 	}, nil
 }
 
+func runLocalBarrierWave(ctx context.Context, wave candidateWave, runOneJob func(trialJob)) {
+	if len(wave.jobs) == 0 || ctx.Err() != nil {
+		return
+	}
+	workerCount := wave.state.maxWorkers
+	if workerCount > len(wave.jobs) {
+		workerCount = len(wave.jobs)
+	}
+	if workerCount < 1 {
+		workerCount = 1
+	}
+	jobCh := make(chan trialJob, len(wave.jobs))
+	for _, j := range wave.jobs {
+		jobCh <- j
+	}
+	close(jobCh)
+
+	var wg sync.WaitGroup
+	for w := 0; w < workerCount; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range jobCh {
+				if ctx.Err() != nil {
+					return
+				}
+				runOneJob(j)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func runNonLocalGroup(ctx context.Context, waves []candidateWave, globalWorkers int, runOneJob func(trialJob)) {
+	var remaining []trialJob
+	for _, w := range waves {
+		remaining = append(remaining, w.jobs...)
+	}
+	if len(remaining) == 0 || ctx.Err() != nil {
+		return
+	}
+	if globalWorkers < 1 {
+		globalWorkers = 1
+	}
+
+	var (
+		mu            sync.Mutex
+		cond          = sync.NewCond(&mu)
+		inFlight      = make(map[*candidateState]int, len(waves))
+		totalInFlight int
+		wg            sync.WaitGroup
+	)
+	stopWake := context.AfterFunc(ctx, func() {
+		mu.Lock()
+		cond.Broadcast()
+		mu.Unlock()
+	})
+	defer stopWake()
+
+	for len(remaining) > 0 {
+		mu.Lock()
+		pickedIdx := -1
+		for pickedIdx < 0 {
+			if ctx.Err() != nil {
+				mu.Unlock()
+				wg.Wait()
+				return
+			}
+			if totalInFlight < globalWorkers {
+				for i, j := range remaining {
+					if inFlight[j.state] < j.state.maxWorkers {
+						pickedIdx = i
+						break
+					}
+				}
+			}
+			if pickedIdx < 0 {
+				cond.Wait()
+			}
+		}
+		picked := remaining[pickedIdx]
+		remaining = append(remaining[:pickedIdx], remaining[pickedIdx+1:]...)
+		totalInFlight++
+		inFlight[picked.state]++
+		mu.Unlock()
+
+		wg.Add(1)
+		go func(j trialJob) {
+			defer wg.Done()
+			defer func() {
+				mu.Lock()
+				totalInFlight--
+				inFlight[j.state]--
+				cond.Signal()
+				mu.Unlock()
+			}()
+			if ctx.Err() != nil {
+				return
+			}
+			runOneJob(j)
+		}(picked)
+	}
+	wg.Wait()
+}
+
 type trialEnv struct {
-	runID         string
-	suite         *suite.Suite
-	job           trialJob
-	timeout       time.Duration
-	slotPool      *sandbox.SlotPool
-	grader        *grader.Grader
-	agentExec     sandbox.Executor
-	clientFactory func(c suite.Candidate, timeout time.Duration) (provider.Client, error)
-	leases        *provider.LeaseCache
-	extraSecrets  []string
-	traceDir      string
-	traceAll      bool
+	runID        string
+	suite        *suite.Suite
+	job          trialJob
+	candState    *candidateState
+	timeout      time.Duration
+	slotPool     *sandbox.SlotPool
+	grader       *grader.Grader
+	agentExec    sandbox.Executor
+	leases       *provider.LeaseCache
+	extraSecrets []string
+	traceDir     string
+	traceAll     bool
 }
 
 func executeTrial(parentCtx context.Context, env trialEnv) store.TrialResult {
@@ -271,6 +542,30 @@ func executeTrial(parentCtx context.Context, env trialEnv) store.TrialResult {
 		Attempt:     env.job.attempt,
 		ExitCode:    1,
 		CreatedAt:   time.Now().UTC(),
+	}
+
+	if env.candState != nil {
+		if env.candState.initErr != nil {
+			tr.Duration = time.Since(start)
+			tr.FailureReason = fmt.Sprintf("init provider client: %v", env.candState.initErr)
+			return tr
+		}
+		if env.candState.preflightErr != nil {
+			tr.Duration = time.Since(start)
+			tr.FailureReason = fmt.Sprintf("preflight failed: %v", env.candState.preflightErr)
+			return tr
+		}
+		if open, cause := env.candState.breaker.isOpen(); open {
+			tr.Duration = time.Since(start)
+			tr.FailureReason = fmt.Sprintf("circuit breaker open after %d consecutive transport failures: %v", TransportCircuitThreshold, cause)
+			return tr
+		}
+	}
+
+	if err := parentCtx.Err(); err != nil {
+		tr.Duration = time.Since(start)
+		tr.FailureReason = fmt.Sprintf("cancelled before trial start: %v", err)
+		return tr
 	}
 
 	trialCtx, cancel := context.WithTimeout(parentCtx, env.timeout)
@@ -362,10 +657,9 @@ func executeTrial(parentCtx context.Context, env trialEnv) store.TrialResult {
 		}
 		patch = extracted
 	} else {
-		client, err := env.clientFactory(env.job.candidate, env.timeout)
-		if err != nil {
+		if env.candState == nil || env.candState.client == nil {
 			tr.Duration = time.Since(start)
-			tr.FailureReason = fmt.Sprintf("init provider client: %v", err)
+			tr.FailureReason = "init provider client: persistent client unavailable"
 			return tr
 		}
 		userPrompt, err := buildUserPrompt(cleanDir, env.job.task)
@@ -378,14 +672,23 @@ func executeTrial(parentCtx context.Context, env trialEnv) store.TrialResult {
 		if env.job.candidate.LocksmithKey != "" {
 			apiKey = env.leases.Get(env.job.candidate.LocksmithKey)
 		}
-		resp, err := client.Generate(trialCtx, provider.GenerateRequest{
+		resp, err := env.candState.client.Generate(trialCtx, provider.GenerateRequest{
 			Model:        env.job.candidate.Model,
 			SystemPrompt: env.job.candidate.ResolvedSystemPrompt,
 			UserPrompt:   userPrompt,
 			Temperature:  env.job.candidate.Temperature,
 			APIKey:       apiKey,
+			MaxTokens:    env.job.candidate.MaxTokens,
+			Think:        env.job.candidate.Think,
+			Format:       env.job.candidate.Format,
+			KeepAlive:    env.job.candidate.KeepAlive,
 		})
 		if err != nil {
+			if provider.IsTransportError(err) {
+				env.candState.breaker.recordTransportErr(err)
+			} else if !errors.Is(err, context.Canceled) {
+				env.candState.breaker.recordReachable()
+			}
 			tr.Duration = time.Since(start)
 			tr.FailureReason = fmt.Sprintf("model inference failed: %v", err)
 			maybeWriteTrace(env, &tr, &grader.GradeVerdict{
@@ -395,6 +698,7 @@ func executeTrial(parentCtx context.Context, env trialEnv) store.TrialResult {
 			})
 			return tr
 		}
+		env.candState.breaker.recordReachable()
 		tr.PromptTokens = resp.PromptTokens
 		tr.OutputTokens = resp.OutputTokens
 		rawOutput = resp.Content

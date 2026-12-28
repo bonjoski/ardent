@@ -446,3 +446,86 @@ tasks:
 		t.Fatal("expected symlink prompt_file to be rejected fail-closed")
 	}
 }
+
+func TestParse_CandidateThroughputFieldsValid(t *testing.T) {
+	dir := t.TempDir()
+	raw := `
+version: 1
+name: "throughput-fields"
+repo: "."
+workers: 4
+candidates:
+  - id: "fast-json"
+    provider: "ollama"
+    model: "gemma3:12b"
+    workers: 4
+    max_tokens: 1024
+    think: false
+    format: "json"
+    keep_alive: "5m"
+  - id: "unload-after"
+    provider: "ollama"
+    model: "qwen2.5-coder:32b"
+    workers: 1
+    max_tokens: 32768
+    think: true
+    format: "none"
+    keep_alive: "0"
+  - id: "pin-forever"
+    provider: "mlx"
+    model: "qwen2.5:7b"
+    keep_alive: "-1"
+tasks:
+  - id: "t1"
+    prompt: "return json"
+    grader:
+      type: "json-schema"
+      required_json_keys: ["ok"]
+`
+	s, err := Parse([]byte(raw), dir)
+	if err != nil {
+		t.Fatalf("Parse valid throughput fields failed: %v", err)
+	}
+	c0 := s.Candidates[0]
+	if c0.Workers != 4 || c0.MaxTokens != 1024 || c0.Think == nil || *c0.Think != false || c0.Format != "json" || c0.KeepAlive != "5m" {
+		t.Fatalf("unexpected candidate 0: %+v", c0)
+	}
+	c1 := s.Candidates[1]
+	if c1.Workers != 1 || c1.MaxTokens != 32768 || c1.Think == nil || *c1.Think != true || c1.Format != "none" || c1.KeepAlive != "0" {
+		t.Fatalf("unexpected candidate 1: %+v", c1)
+	}
+	if s.Candidates[2].KeepAlive != "-1" {
+		t.Fatalf("unexpected candidate 2 keep_alive: %q", s.Candidates[2].KeepAlive)
+	}
+}
+
+func TestParse_RejectsInvalidCandidateThroughputFields(t *testing.T) {
+	cases := []struct {
+		name   string
+		fields string
+		want   string
+	}{
+		{name: "workers_negative", fields: "workers: -1", want: "out of range"},
+		{name: "workers_above_ceiling", fields: "workers: 5", want: "out of range"},
+		{name: "max_tokens_negative", fields: "max_tokens: -10", want: "out of range"},
+		{name: "max_tokens_above_ceiling", fields: "max_tokens: 32769", want: "out of range"},
+		{name: "format_yaml_rejected", fields: `format: "yaml"`, want: "unsupported format"},
+		{name: "format_uppercase_rejected", fields: `format: "JSON"`, want: "unsupported format"},
+		{name: "keep_alive_days_rejected", fields: `keep_alive: "5d"`, want: "invalid keep_alive"},
+		{name: "keep_alive_too_many_digits", fields: `keep_alive: "100000s"`, want: "invalid keep_alive"},
+		{name: "keep_alive_negative_duration", fields: `keep_alive: "-5m"`, want: "invalid keep_alive"},
+		{name: "keep_alive_injection", fields: `keep_alive: "5m;rm"`, want: "invalid keep_alive"},
+		{name: "keep_alive_newline", fields: "keep_alive: \"5m\\n\"", want: "invalid keep_alive"},
+		{name: "unknown_candidate_field", fields: "max_token: 100", want: "yaml parse error"},
+	}
+	dir := t.TempDir()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := "version: 1\nname: \"bad-cand\"\nrepo: \".\"\ncandidates:\n  - id: \"c1\"\n    provider: \"ollama\"\n    model: \"m\"\n    " + tc.fields + "\ntasks:\n  - id: \"t1\"\n    prompt: \"hi\"\n    grader:\n      type: \"json-schema\"\n      required_json_keys: [\"ok\"]\n"
+			_, err := Parse([]byte(raw), dir)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("case %s: want error containing %q, got %v", tc.name, tc.want, err)
+			}
+		})
+	}
+}

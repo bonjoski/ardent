@@ -425,6 +425,17 @@ func FuzzParseSuite(f *testing.F) {
 			if s.Workers < 1 || s.Workers > suite.MaxWorkers {
 				t.Fatalf("workers invariant violated: %d", s.Workers)
 			}
+			for _, cand := range s.Candidates {
+				if cand.Workers < 0 || cand.Workers > suite.MaxWorkers {
+					t.Fatalf("candidate workers invariant violated: %d", cand.Workers)
+				}
+				if cand.MaxTokens < 0 || cand.MaxTokens > suite.MaxCandidateTokens {
+					t.Fatalf("candidate max_tokens invariant violated: %d", cand.MaxTokens)
+				}
+				if cand.Format != "" && cand.Format != "json" && cand.Format != "none" {
+					t.Fatalf("candidate format invariant violated: %q", cand.Format)
+				}
+			}
 			for _, task := range s.Tasks {
 				if task.Grader.Type == "command" && len(task.Grader.AllowlistedCmd) > 0 {
 					if !suite.AllowedGraderBinaries[strings.ToLower(task.Grader.AllowlistedCmd[0])] {

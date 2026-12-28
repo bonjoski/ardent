@@ -321,6 +321,24 @@ func TestPolicy_EnforceSuite(t *testing.T) {
 			t.Fatalf("expected ErrPolicyViolation for sandbox=none, got %v", err)
 		}
 	})
+
+	t.Run("candidate workers exceeding policy max_parallel_workers blocked", func(t *testing.T) {
+		s := baseSuite()
+		s.Workers = 1
+		s.Candidates[0].Workers = 4
+		if err := pol.EnforceSuite(s, 1, 0, 0); !errors.Is(err, ErrPolicyViolation) {
+			t.Fatalf("expected ErrPolicyViolation for candidate workers=4 with policy max=2, got %v", err)
+		}
+	})
+
+	t.Run("candidate workers within policy max_parallel_workers allowed", func(t *testing.T) {
+		s := baseSuite()
+		s.Workers = 1
+		s.Candidates[0].Workers = 2
+		if err := pol.EnforceSuite(s, 1, 0, 0); err != nil {
+			t.Fatalf("expected candidate workers=2 with policy max=2 to pass, got %v", err)
+		}
+	})
 }
 
 func TestValidate_PayloadTooLargeDoS(t *testing.T) {
