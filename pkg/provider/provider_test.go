@@ -10,9 +10,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -97,6 +99,181 @@ func TestLeaseCache_AmortizesAndZeroizes(t *testing.T) {
 	lc.Zeroize()
 	if got := lc.Get("API_KEY"); got != "" {
 		t.Fatalf("expected empty after Zeroize, got %q", got)
+	}
+}
+
+func TestLeaseCache_PrefetchReleasesLockDuringFetchAndCoalesces(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		k1Started := make(chan struct{})
+		k1Release := make(chan struct{})
+		var k1Calls atomic.Int32
+
+		lc := NewLeaseCache(func(_ context.Context, keyName string) ([]byte, error) {
+			if keyName == "K1" {
+				if k1Calls.Add(1) == 1 {
+					close(k1Started)
+					<-k1Release
+				}
+				return []byte("val-1"), nil
+			}
+			return []byte("val-" + keyName), nil
+		})
+
+		if err := lc.Prefetch(context.Background(), []string{"EXISTING"}); err != nil {
+			t.Fatalf("warmup Prefetch: %v", err)
+		}
+
+		// Launch 2 concurrent Prefetch("K1") calls that block on k1Release.
+		var wg sync.WaitGroup
+		wg.Add(2)
+		errs := make([]error, 2)
+		for i := 0; i < 2; i++ {
+			go func(idx int) {
+				defer wg.Done()
+				errs[idx] = lc.Prefetch(context.Background(), []string{"K1"})
+			}(i)
+		}
+		<-k1Started
+		synctest.Wait()
+
+		// While K1 fetch is blocked, Get(), Secrets(), and Prefetch("K2") must NOT block on l.mu.
+		if got := lc.Get("EXISTING"); got != "val-EXISTING" {
+			t.Fatalf("Get blocked or wrong value: %q", got)
+		}
+		if secs := lc.Secrets(); len(secs) != 1 {
+			t.Fatalf("expected 1 secret while K1 inflight, got %d", len(secs))
+		}
+		if err := lc.Prefetch(context.Background(), []string{"K2"}); err != nil {
+			t.Fatalf("Prefetch(K2) while K1 blocked: %v", err)
+		}
+
+		close(k1Release)
+		wg.Wait()
+		for i, err := range errs {
+			if err != nil {
+				t.Fatalf("concurrent Prefetch %d error: %v", i, err)
+			}
+		}
+		if k1Calls.Load() != 1 {
+			t.Fatalf("expected 1 coalesced fetch for K1, got %d", k1Calls.Load())
+		}
+		if got := lc.Get("K1"); got != "val-1" {
+			t.Fatalf("expected val-1, got %q", got)
+		}
+	})
+}
+
+func TestLeaseCache_ZeroizeFencingErrorCoalescingAndPanicCleanup(t *testing.T) {
+	// 1. Zeroize invalidates both in-flight leader and coalesced waiter (no post-Zeroize resurrection).
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var calls atomic.Int32
+		lc := NewLeaseCache(func(_ context.Context, _ string) ([]byte, error) {
+			calls.Add(1)
+			close(started)
+			<-release
+			return []byte("secret-after-zeroize"), nil
+		})
+		errs := make([]error, 2)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		for i := 0; i < 2; i++ {
+			go func(idx int) {
+				defer wg.Done()
+				errs[idx] = lc.Prefetch(context.Background(), []string{"K1"})
+			}(i)
+		}
+		<-started
+		synctest.Wait()
+		lc.Zeroize()
+		close(release)
+		wg.Wait()
+		for i, err := range errs {
+			if !errors.Is(err, ErrLeaseCacheZeroized) {
+				t.Fatalf("goroutine %d expected ErrLeaseCacheZeroized, got %v", i, err)
+			}
+		}
+		if calls.Load() != 1 || lc.Get("K1") != "" {
+			t.Fatalf("expected 1 call and empty cache after Zeroize, calls=%d val=%q", calls.Load(), lc.Get("K1"))
+		}
+	})
+
+	// 2. Errors are coalesced across concurrent callers (no biometric prompt storm).
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		wantErr := errors.New("biometric denied")
+		var calls atomic.Int32
+		lc := NewLeaseCache(func(_ context.Context, _ string) ([]byte, error) {
+			if calls.Add(1) == 1 {
+				close(started)
+				<-release
+			}
+			return nil, wantErr
+		})
+		var wg sync.WaitGroup
+		errs := make([]error, 4)
+		wg.Add(4)
+		for i := 0; i < 4; i++ {
+			go func(idx int) {
+				defer wg.Done()
+				errs[idx] = lc.Prefetch(context.Background(), []string{"K1"})
+			}(i)
+		}
+		<-started
+		synctest.Wait()
+		close(release)
+		wg.Wait()
+		if calls.Load() != 1 {
+			t.Fatalf("expected 1 coalesced failing fetch, got %d", calls.Load())
+		}
+		for i, err := range errs {
+			if !errors.Is(err, wantErr) {
+				t.Fatalf("waiter %d expected %v, got %v", i, wantErr, err)
+			}
+		}
+	})
+
+	// 3. Partial buffer returned alongside error is zeroized.
+	partial := []byte("partial-secret-bytes")
+	lcErr := NewLeaseCache(func(_ context.Context, _ string) ([]byte, error) {
+		return partial, errors.New("truncated")
+	})
+	if err := lcErr.Prefetch(context.Background(), []string{"P1"}); err == nil {
+		t.Fatal("expected error")
+	}
+	for i, b := range partial {
+		if b != 0 {
+			t.Fatalf("partial secret byte %d not zeroized: %d", i, b)
+		}
+	}
+
+	// 4. Panic inside fetcher cleans up inflight entry so future Prefetch succeeds.
+	var attempt atomic.Int32
+	lcPanic := NewLeaseCache(func(_ context.Context, _ string) ([]byte, error) {
+		if attempt.Add(1) == 1 {
+			panic("boom")
+		}
+		return []byte("recovered"), nil
+	})
+	var panicVal any
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				panicVal = r
+			}
+		}()
+		_ = lcPanic.Prefetch(context.Background(), []string{"PANIC_KEY"})
+	}()
+	if panicVal == nil {
+		t.Fatal("expected initial Prefetch to panic")
+	}
+	if err := lcPanic.Prefetch(context.Background(), []string{"PANIC_KEY"}); err != nil {
+		t.Fatalf("Prefetch after panic failed: %v", err)
+	}
+	if got := lcPanic.Get("PANIC_KEY"); got != "recovered" {
+		t.Fatalf("expected recovered, got %q", got)
 	}
 }
 
