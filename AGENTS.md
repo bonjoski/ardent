@@ -9,4 +9,4 @@
 3. **Pre-Dial SSRF IP Pinning:** Local providers (`ollama`, `mlx`) must validate every resolved IP via `netip.Addr.Unmap().IsLoopback()`, disable HTTP redirects, and set `Transport.Proxy = nil`. Remote `openai-compat` endpoints must enforce HTTPS + TLS 1.3 PQC hybrid curves and block private/link-local/IMDS IPs.
 4. **Secret Redaction & Zeroization:** Amortize `locksmith get` calls once upfront, pass loaded secrets as `extraSecrets` into `tinmind/pkg/redact` / `tinmind/pkg/trace`, and zeroize secret buffers before exit.
 5. **Bounded Concurrency:** Enforce host-wide `flock` VM slot pooling (`default=2`, `hard ceiling=4`) and single-writer SQLite WAL (`SetMaxOpenConns(1)`).
-6. **Commit & Signing:** All commits and tags must be GPG-signed (`git commit -S` with key `7BB5B44244E586B0`) and pass `go test -race -count=1 ./...` + `go vet ./...`.
+6. **Commit & Signing:** Pass `go test -race -count=1 ./...` + `go vet ./...`, and follow universal pre-commit audit, commit-approval, and GPG signing rules in `~/.gemini/GEMINI.md`.
