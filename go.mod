@@ -4,7 +4,7 @@ go 1.27.5
 
 require (
 	github.com/bonjoski/kit v0.1.2
-	github.com/bonjoski/tinmind v0.2.0
+	github.com/bonjoski/tinmind v0.3.1
 	go.yaml.in/yaml/v3 v3.0.4
 	golang.org/x/sys v0.50.0
 	modernc.org/sqlite v1.63.0
