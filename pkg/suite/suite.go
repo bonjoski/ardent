@@ -16,6 +16,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/bonjoski/kit/safehttp"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -101,57 +102,14 @@ var (
 		"aider":  true,
 	}
 
-	restrictedRemotePrefixes = mustParsePrefixes([]string{
-		"0.0.0.0/8",
-		"10.0.0.0/8",
-		"100.64.0.0/10",
-		"127.0.0.0/8",
-		"169.254.0.0/16",
-		"172.16.0.0/12",
-		"192.0.0.0/24",
-		"192.0.2.0/24",
-		"192.168.0.0/16",
-		"198.18.0.0/15",
-		"198.51.100.0/24",
-		"203.0.113.0/24",
-		"224.0.0.0/4",
-		"240.0.0.0/4",
-		"::/128",
-		"::1/128",
-		"64:ff9b::/96",
-		"64:ff9b:1::/48",
-		"100::/64",
-		"2001:db8::/32",
-		"fc00::/7",
-		"fe80::/10",
-		"ff00::/8",
-	})
-
 	ErrValidation = errors.New("eval suite validation failed")
 )
 
-func mustParsePrefixes(raw []string) []netip.Prefix {
-	out := make([]netip.Prefix, 0, len(raw))
-	for _, s := range raw {
-		out = append(out, netip.MustParsePrefix(s))
-	}
-	return out
-}
-
 // IsRestrictedRemoteIP returns true if ip belongs to loopback, private, link-local,
-// CGNAT (100.64.0.0/10), NAT64 (64:ff9b::/96), benchmarking, documentation, multicast, or unspecified ranges.
+// CGNAT (100.64.0.0/10), NAT64 (64:ff9b::/96), benchmarking, documentation, multicast,
+// non-2000::/3 IPv6, or unspecified ranges via bonjoski/kit/safehttp.
 func IsRestrictedRemoteIP(ip netip.Addr) bool {
-	u := ip.Unmap()
-	if !u.IsValid() || u.Zone() != "" || !u.IsGlobalUnicast() || u.IsLoopback() || u.IsPrivate() ||
-		u.IsLinkLocalUnicast() || u.IsLinkLocalMulticast() || u.IsUnspecified() || u.IsMulticast() {
-		return true
-	}
-	for _, p := range restrictedRemotePrefixes {
-		if p.Contains(u) {
-			return true
-		}
-	}
-	return false
+	return safehttp.IsBlockedAddr(ip)
 }
 
 // IsExplicitLoopbackHost reports whether host is literally localhost, 127.0.0.1/8, or ::1.
@@ -161,7 +119,7 @@ func IsExplicitLoopbackHost(host string) bool {
 		return true
 	}
 	if ip, err := netip.ParseAddr(h); err == nil {
-		return ip.Unmap().IsLoopback()
+		return safehttp.IsLoopbackAddr(ip)
 	}
 	return false
 }

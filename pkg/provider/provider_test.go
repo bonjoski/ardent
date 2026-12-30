@@ -671,3 +671,17 @@ func TestPreflight_ChecksStatusBeforeReadingBody(t *testing.T) {
 		t.Fatalf("openai-compat Preflight waited on response body instead of returning on 502 (%v)", elapsed)
 	}
 }
+
+func TestLoopbackHTTPClient_WrapsInvalidAddrAndDNSErrorAsSSRF(t *testing.T) {
+	client := NewLoopbackHTTPClient(2 * time.Second)
+	tr, ok := client.Transport.(*http.Transport)
+	if !ok || tr == nil || tr.DialContext == nil {
+		t.Fatal("expected *http.Transport with DialContext")
+	}
+	if _, err := tr.DialContext(context.Background(), "tcp", "not-a-host-port"); !errors.Is(err, ErrSSRFBlocked) {
+		t.Fatalf("invalid addr err = %v, want ErrSSRFBlocked", err)
+	}
+	if _, err := tr.DialContext(context.Background(), "tcp", "nonexistent.invalid:11434"); !errors.Is(err, ErrSSRFBlocked) {
+		t.Fatalf("DNS error err = %v, want ErrSSRFBlocked", err)
+	}
+}

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/bonjoski/ardent/pkg/suite"
+	"github.com/bonjoski/kit/safehttp"
 )
 
 const (
@@ -73,7 +74,7 @@ func IsTransportError(err error) bool {
 	if errors.Is(err, context.Canceled) {
 		return false
 	}
-	if errors.Is(err, ErrSSRFBlocked) {
+	if errors.Is(err, ErrSSRFBlocked) || errors.Is(err, safehttp.ErrBlockedIP) || errors.Is(err, safehttp.ErrNonLoopback) {
 		return true
 	}
 	var netOpErr *net.OpError
@@ -111,28 +112,44 @@ func IsTransportError(err error) bool {
 	return false
 }
 
-// NewLoopbackHTTPClient returns an HTTP client whose DialContext enforces pre-dial loopback IP pinning
-// (blocking DNS rebinding, external hosts, IPv4-mapped non-loopback IPv6, redirects, and env proxies).
+// NewLoopbackHTTPClient returns an HTTP client built via bonjoski/kit/safehttp whose DialContext
+// enforces pre-dial loopback IP pinning (blocking DNS rebinding, external hosts, IPv4-mapped
+// non-loopback IPv6, redirects, and env proxies).
 func NewLoopbackHTTPClient(timeout time.Duration) *http.Client {
-	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	tr := &http.Transport{
-		Proxy: nil, // Never route loopback model traffic through HTTP_PROXY.
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return dialPinned(ctx, dialer, network, addr, true)
-		},
-		ForceAttemptHTTP2:     false,
-		MaxIdleConns:          8,
-		MaxIdleConnsPerHost:   8,
-		IdleConnTimeout:       30 * time.Second,
-		ResponseHeaderTimeout: timeout,
+	reqTimeout := timeout
+	if reqTimeout <= 0 {
+		reqTimeout = 30 * time.Second
 	}
-	return &http.Client{
-		Transport: tr,
-		Timeout:   timeout,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+	client, err := safehttp.NewLoopbackClientWithOptions(
+		safehttp.WithTimeout(reqTimeout),
+		safehttp.WithDialTimeout(10*time.Second),
+		safehttp.WithResponseHeaderTimeout(reqTimeout),
+	)
+	if err != nil {
+		client = safehttp.NewLoopbackClient(reqTimeout)
 	}
+	if tr, ok := client.Transport.(*http.Transport); ok && tr != nil {
+		tr.ForceAttemptHTTP2 = false
+		tr.MaxIdleConns = 8
+		tr.MaxIdleConnsPerHost = 8
+		tr.IdleConnTimeout = 30 * time.Second
+		if baseDial := tr.DialContext; baseDial != nil {
+			tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				conn, dErr := baseDial(ctx, network, addr)
+				if dErr != nil {
+					var dnsErr *net.DNSError
+					if errors.Is(dErr, safehttp.ErrNonLoopback) ||
+						errors.Is(dErr, safehttp.ErrBlockedIP) ||
+						errors.As(dErr, &dnsErr) ||
+						strings.HasPrefix(dErr.Error(), "safehttp:") {
+						return nil, fmt.Errorf("%w: %w", ErrSSRFBlocked, dErr)
+					}
+				}
+				return conn, dErr
+			}
+		}
+	}
+	return client
 }
 
 // NewRemoteHTTPClient returns an HTTP client enforcing TLS 1.3 (PQC hybrid curves), no redirects,
@@ -198,15 +215,15 @@ func dialPinned(ctx context.Context, dialer *net.Dialer, network, addr string, r
 	for _, raw := range ips {
 		ip := raw.Unmap()
 		if requireLoopback {
-			if !ip.IsLoopback() {
+			if !safehttp.IsLoopbackAddr(raw) {
 				return nil, fmt.Errorf("%w: host %q resolved to non-loopback IP %s", ErrSSRFBlocked, host, ip)
 			}
 		} else if explicitLoopback {
-			if !ip.IsLoopback() {
+			if !safehttp.IsLoopbackAddr(raw) {
 				return nil, fmt.Errorf("%w: loopback host %q resolved to non-loopback IP %s", ErrSSRFBlocked, host, ip)
 			}
 		} else {
-			if suite.IsRestrictedRemoteIP(ip) {
+			if safehttp.IsBlockedAddr(raw) {
 				return nil, fmt.Errorf("%w: remote host %q resolved to restricted IP %s", ErrSSRFBlocked, host, ip)
 			}
 		}
@@ -275,12 +292,12 @@ func (c *OllamaClient) Preflight(ctx context.Context, model string) error {
 		return fmt.Errorf("ollama preflight HTTP %d", resp.StatusCode)
 	}
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBytes+1))
+	raw, err := safehttp.ReadBounded(resp.Body, MaxResponseBytes)
 	if err != nil {
+		if errors.Is(err, safehttp.ErrBodyTooLarge) {
+			return fmt.Errorf("ollama preflight response exceeded %d byte cap", MaxResponseBytes)
+		}
 		return fmt.Errorf("ollama preflight read: %w", err)
-	}
-	if int64(len(raw)) > MaxResponseBytes {
-		return fmt.Errorf("ollama preflight response exceeded %d byte cap", MaxResponseBytes)
 	}
 
 	var parsed struct {
@@ -377,12 +394,12 @@ func (c *OllamaClient) Generate(ctx context.Context, req GenerateRequest) (*Gene
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBytes+1))
+	raw, err := safehttp.ReadBounded(resp.Body, MaxResponseBytes)
 	if err != nil {
+		if errors.Is(err, safehttp.ErrBodyTooLarge) {
+			return nil, fmt.Errorf("provider response exceeded %d byte cap", MaxResponseBytes)
+		}
 		return nil, err
-	}
-	if int64(len(raw)) > MaxResponseBytes {
-		return nil, fmt.Errorf("provider response exceeded %d byte cap", MaxResponseBytes)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("ollama HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
@@ -538,12 +555,12 @@ func (c *OpenAICompatClient) Generate(ctx context.Context, req GenerateRequest) 
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBytes+1))
+	raw, err := safehttp.ReadBounded(resp.Body, MaxResponseBytes)
 	if err != nil {
+		if errors.Is(err, safehttp.ErrBodyTooLarge) {
+			return nil, fmt.Errorf("provider response exceeded %d byte cap", MaxResponseBytes)
+		}
 		return nil, err
-	}
-	if int64(len(raw)) > MaxResponseBytes {
-		return nil, fmt.Errorf("provider response exceeded %d byte cap", MaxResponseBytes)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("openai-compat HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))

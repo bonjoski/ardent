@@ -381,3 +381,35 @@ func FuzzValidateBytes(f *testing.F) {
 		}
 	})
 }
+
+func TestEPVP_KitHardenedInvariants(t *testing.T) {
+	// Unknown keys must report Field="<unknown>" without echoing the raw key name.
+	secretKey := "SECRET_POLICY_KEY_9981"
+	resp := ValidateReader(strings.NewReader(`{"protocol_version":"1.0","tool":"ardent","policy":{"require_sandbox":true,"` + secretKey + `":true}}`))
+	if resp.Valid || len(resp.Errors) == 0 {
+		t.Fatalf("expected invalid response for unknown key, got %+v", resp)
+	}
+	if resp.Errors[0].Field != "<unknown>" || strings.Contains(resp.Errors[0].Message, secretKey) {
+		t.Fatalf("unknown key not redacted properly: %+v", resp.Errors[0])
+	}
+
+	// Unicode Cf format characters in string values must be rejected.
+	resp = ValidateReader(strings.NewReader(`{"protocol_version":"1.0","tool":"ardent","policy":{"require_sandbox":true,"allowed_model_prefixes":["ollama/\u200b"]}}`))
+	if resp.Valid {
+		t.Fatalf("expected Unicode Cf character to be rejected")
+	}
+
+	// Case-folded duplicate keys must be rejected.
+	resp = ValidateReader(strings.NewReader(`{"protocol_version":"1.0","tool":"ardent","policy":{"require_sandbox":true,"REQUIRE_SANDBOX":false}}`))
+	if resp.Valid {
+		t.Fatalf("expected case-folded duplicate key to be rejected")
+	}
+}
+
+func TestValidate_OversizedWhitespacePayloadTooLarge(t *testing.T) {
+	oversized := strings.Repeat(" ", MaxRequestBytes+16)
+	resp := ValidateReader(strings.NewReader(oversized))
+	if resp.Valid || len(resp.Errors) == 0 || resp.Errors[0].Code != "PAYLOAD_TOO_LARGE" {
+		t.Fatalf("expected PAYLOAD_TOO_LARGE for oversized whitespace, got %+v", resp)
+	}
+}
