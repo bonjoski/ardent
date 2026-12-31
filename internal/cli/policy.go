@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"encoding/json"
@@ -7,7 +7,7 @@ import (
 	"io"
 	"os"
 
-	"github.com/bonjoski/ardent/pkg/epvp"
+	"github.com/bonjoski/ardent/internal/epvp"
 )
 
 func cmdPolicy(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -19,21 +19,22 @@ Subcommands:
   manifest [--json]      Print Ardent's canonical PPMS v1 policy manifest JSON
   validate --stdin       Validate an EPVP 1.0 policy envelope piped on stdin
 `
-	if len(args) == 0 {
-		fmt.Fprint(stdout, usage)
+	if len(args) < 1 {
+		_, _ = fmt.Fprint(stdout, usage)
 		return 2
 	}
 
-	switch args[0] {
+	sub, rest := args[0], args[1:]
+	switch sub {
 	case "help", "-h", "--help":
-		fmt.Fprint(stdout, usage)
+		_, _ = fmt.Fprint(stdout, usage)
 		return 0
 	case "manifest":
-		return cmdPolicyManifest(args[1:], stdout, stderr)
+		return cmdPolicyManifest(rest, stdout, stderr)
 	case "validate":
-		return cmdPolicyValidate(args[1:], stdin, stdout, stderr)
+		return cmdPolicyValidate(rest, stdin, stdout, stderr)
 	default:
-		fmt.Fprintf(stderr, "ardent policy: unknown subcommand %q\n\n%s", args[0], usage)
+		_, _ = fmt.Fprintf(stderr, "ardent policy: unknown subcommand %q\n\n%s", sub, usage)
 		return 2
 	}
 }
@@ -46,16 +47,16 @@ func cmdPolicyManifest(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if fs.NArg() != 0 {
-		fmt.Fprintln(stderr, "usage: ardent policy manifest [--json]")
+		_, _ = fmt.Fprintln(stderr, "usage: ardent policy manifest [--json]")
 		return 2
 	}
 	if !*asJSON {
-		fmt.Fprintln(stderr, "ardent policy manifest only supports JSON output")
+		_, _ = fmt.Fprintln(stderr, "ardent policy manifest only supports JSON output")
 		return 2
 	}
 	raw := epvp.ManifestBytes()
 	if _, err := stdout.Write(raw); err != nil {
-		fmt.Fprintf(stderr, "write manifest: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "write manifest: %v\n", err)
 		return 1
 	}
 	if len(raw) > 0 && raw[len(raw)-1] != '\n' {
@@ -76,12 +77,12 @@ func cmdPolicyValidate(args []string, stdin io.Reader, stdout, stderr io.Writer)
 	}
 	// STRIDE Information Disclosure invariant: never accept policy payloads via argv.
 	if !*useStdin || fs.NArg() != 0 {
-		fmt.Fprintln(stderr, "usage: ardent policy validate --stdin")
+		_, _ = fmt.Fprintln(stderr, "usage: ardent policy validate --stdin")
 		return 2
 	}
 	resp := epvp.ValidateReader(stdin)
 	if err := json.NewEncoder(stdout).Encode(resp); err != nil {
-		fmt.Fprintf(stderr, "encode validation response: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "encode validation response: %v\n", err)
 		return 1
 	}
 	if !resp.Valid {

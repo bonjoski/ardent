@@ -1,7 +1,8 @@
-package main
+package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -12,13 +13,13 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/bonjoski/ardent/pkg/store"
+	"github.com/bonjoski/ardent/internal/store"
 )
 
 func TestCLI_PostPositionalFlagsWork(t *testing.T) {
 	examplePath := filepath.Join("..", "..", "examples", "eval.yaml")
 	var out, errBuf bytes.Buffer
-	code := runCLI([]string{"validate", examplePath, "--json"}, &out, &errBuf)
+	code := Run(context.Background(), []string{"validate", examplePath, "--json"}, os.Stdin, &out, &errBuf)
 	if code != 0 {
 		t.Fatalf("validate post-positional --json failed (code=%d): %s", code, errBuf.String())
 	}
@@ -43,7 +44,7 @@ func TestCLI_PostPositionalFlagsWork(t *testing.T) {
 
 	out.Reset()
 	errBuf.Reset()
-	if code := runCLI([]string{"report", "ar-1", "--db", dbPath, "--markdown"}, &out, &errBuf); code != 0 {
+	if code := Run(context.Background(), []string{"report", "ar-1", "--db", dbPath, "--markdown"}, os.Stdin, &out, &errBuf); code != 0 {
 		t.Fatalf("report failed (code=%d): %s", code, errBuf.String())
 	}
 	if !strings.Contains(out.String(), "| `c1` |") {
@@ -52,7 +53,7 @@ func TestCLI_PostPositionalFlagsWork(t *testing.T) {
 
 	out.Reset()
 	errBuf.Reset()
-	if code := runCLI([]string{"compare", "ar-1", "ar-2", "--db", dbPath, "--markdown"}, &out, &errBuf); code != 0 {
+	if code := Run(context.Background(), []string{"compare", "ar-1", "ar-2", "--db", dbPath, "--markdown"}, os.Stdin, &out, &errBuf); code != 0 {
 		t.Fatalf("compare failed (code=%d): %s", code, errBuf.String())
 	}
 	if !strings.Contains(out.String(), "+100.0%") {
@@ -61,7 +62,7 @@ func TestCLI_PostPositionalFlagsWork(t *testing.T) {
 
 	out.Reset()
 	errBuf.Reset()
-	if code := runCLI([]string{"version"}, &out, &errBuf); code != 0 || strings.Contains(out.String(), "vv") {
+	if code := Run(context.Background(), []string{"version"}, os.Stdin, &out, &errBuf); code != 0 || strings.Contains(out.String(), "vv") {
 		t.Fatalf("unexpected version output (code=%d): %q", code, out.String())
 	}
 }
@@ -151,7 +152,7 @@ tasks:
 		{"run", suitePath, "--db", dbPath, "--candidate", ""},
 	} {
 		var out, errBuf bytes.Buffer
-		if code := runCLI(badArgs, &out, &errBuf); code != 2 {
+		if code := Run(context.Background(), badArgs, os.Stdin, &out, &errBuf); code != 2 {
 			t.Fatalf("args %v: got exit %d, want 2 (stderr=%s)", badArgs, code, errBuf.String())
 		}
 	}
@@ -161,7 +162,7 @@ tasks:
 
 	// Filtered run with --cache and --fail-fast-attempts: 1 candidate x 1 task x 2 attempts = 1 live inference + 1 cache hit.
 	var out, errBuf bytes.Buffer
-	code := runCLI([]string{
+	code := Run(context.Background(), []string{
 		"run", suitePath,
 		"--db", dbPath,
 		"--trace-dir", traceDir,
@@ -170,7 +171,7 @@ tasks:
 		"--cache",
 		"--fail-fast-attempts",
 		"--json",
-	}, &out, &errBuf)
+	}, os.Stdin, &out, &errBuf)
 	if code != 0 {
 		t.Fatalf("filtered cached run failed (code=%d): %s", code, errBuf.String())
 	}
@@ -181,7 +182,7 @@ tasks:
 	// `ardent cache stats --json` reports 1 entry.
 	out.Reset()
 	errBuf.Reset()
-	if code := runCLI([]string{"cache", "stats", "--db", dbPath, "--json"}, &out, &errBuf); code != 0 {
+	if code := Run(context.Background(), []string{"cache", "stats", "--db", dbPath, "--json"}, os.Stdin, &out, &errBuf); code != 0 {
 		t.Fatalf("cache stats failed (code=%d): %s", code, errBuf.String())
 	}
 	var stats store.CacheStats
@@ -192,20 +193,20 @@ tasks:
 	// `ardent cache clear` without --yes must fail closed (exit 2) without truncating.
 	out.Reset()
 	errBuf.Reset()
-	if code := runCLI([]string{"cache", "clear", "--db", dbPath}, &out, &errBuf); code != 2 {
+	if code := Run(context.Background(), []string{"cache", "clear", "--db", dbPath}, os.Stdin, &out, &errBuf); code != 2 {
 		t.Fatalf("cache clear without --yes: got exit %d, want 2", code)
 	}
 
 	// `ardent cache clear --yes` truncates trial_cache.
 	out.Reset()
 	errBuf.Reset()
-	if code := runCLI([]string{"cache", "clear", "--db", dbPath, "--yes"}, &out, &errBuf); code != 0 {
+	if code := Run(context.Background(), []string{"cache", "clear", "--db", dbPath, "--yes"}, os.Stdin, &out, &errBuf); code != 0 {
 		t.Fatalf("cache clear --yes failed (code=%d): %s", code, errBuf.String())
 	}
 
 	out.Reset()
 	errBuf.Reset()
-	if code := runCLI([]string{"cache", "stats", "--db", dbPath, "--json"}, &out, &errBuf); code != 0 {
+	if code := Run(context.Background(), []string{"cache", "stats", "--db", dbPath, "--json"}, os.Stdin, &out, &errBuf); code != 0 {
 		t.Fatalf("cache stats after clear failed: %s", errBuf.String())
 	}
 	if err := json.Unmarshal(out.Bytes(), &stats); err != nil || stats.Entries != 0 {

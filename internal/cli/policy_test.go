@@ -1,20 +1,21 @@
-package main
+package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/bonjoski/ardent/pkg/epvp"
+	"github.com/bonjoski/ardent/internal/epvp"
 )
 
 func TestCLI_PolicyManifestAndValidate(t *testing.T) {
 	t.Run("manifest emits valid PPMS v1 JSON", func(t *testing.T) {
 		var stdout, stderr bytes.Buffer
-		code := runCLIWithIO([]string{"policy", "manifest", "--json"}, nil, &stdout, &stderr)
+		code := Run(context.Background(), []string{"policy", "manifest", "--json"}, nil, &stdout, &stderr)
 		if code != 0 {
 			t.Fatalf("expected exit 0, got %d (stderr=%s)", code, stderr.String())
 		}
@@ -30,7 +31,7 @@ func TestCLI_PolicyManifestAndValidate(t *testing.T) {
 	t.Run("validate accepts valid stdin payload", func(t *testing.T) {
 		var stdout, stderr bytes.Buffer
 		in := strings.NewReader(`{"protocol_version":"1.0","tool":"ardent","policy":{"require_sandbox":true,"max_parallel_workers":2,"allowed_model_prefixes":["ollama/","mlx/"]}}`)
-		code := runCLIWithIO([]string{"policy", "validate", "--stdin"}, in, &stdout, &stderr)
+		code := Run(context.Background(), []string{"policy", "validate", "--stdin"}, in, &stdout, &stderr)
 		if code != 0 {
 			t.Fatalf("expected exit 0, got %d (stdout=%s stderr=%s)", code, stdout.String(), stderr.String())
 		}
@@ -43,7 +44,7 @@ func TestCLI_PolicyManifestAndValidate(t *testing.T) {
 	t.Run("validate fails closed on invalid policy", func(t *testing.T) {
 		var stdout, stderr bytes.Buffer
 		in := strings.NewReader(`{"protocol_version":"1.0","tool":"ardent","policy":{"require_sandbox":true,"max_parallel_workers":99}}`)
-		code := runCLIWithIO([]string{"policy", "validate", "--stdin"}, in, &stdout, &stderr)
+		code := Run(context.Background(), []string{"policy", "validate", "--stdin"}, in, &stdout, &stderr)
 		if code != 1 {
 			t.Fatalf("expected exit 1, got %d", code)
 		}
@@ -55,7 +56,7 @@ func TestCLI_PolicyManifestAndValidate(t *testing.T) {
 
 	t.Run("validate rejects missing --stdin or positional argv smuggling", func(t *testing.T) {
 		var stdout, stderr bytes.Buffer
-		code := runCLIWithIO([]string{"policy", "validate", `{"policy":{}}`}, strings.NewReader(""), &stdout, &stderr)
+		code := Run(context.Background(), []string{"policy", "validate", `{"policy":{}}`}, strings.NewReader(""), &stdout, &stderr)
 		if code != 2 {
 			t.Fatalf("expected exit 2 (usage), got %d", code)
 		}
@@ -66,7 +67,7 @@ func TestCLI_StartupPolicyFailClosedAndEnforcement(t *testing.T) {
 	t.Run("malformed BONJOSKI_POLICY_ARDENT fails closed at startup", func(t *testing.T) {
 		t.Setenv("BONJOSKI_POLICY_ARDENT", `{"require_sandbox":true,"evil":1}`)
 		var stdout, stderr bytes.Buffer
-		code := runCLIWithIO([]string{"list", "--json"}, nil, &stdout, &stderr)
+		code := Run(context.Background(), []string{"list", "--json"}, nil, &stdout, &stderr)
 		if code != 1 {
 			t.Fatalf("expected exit 1, got %d (stderr=%q)", code, stderr.String())
 		}
@@ -78,7 +79,7 @@ func TestCLI_StartupPolicyFailClosedAndEnforcement(t *testing.T) {
 	t.Run("oversized BONJOSKI_POLICY_ARDENT fails closed at startup", func(t *testing.T) {
 		t.Setenv("BONJOSKI_POLICY_ARDENT", strings.Repeat("a", epvp.MaxEnvPolicyBytes+16))
 		var stdout, stderr bytes.Buffer
-		code := runCLIWithIO([]string{"version"}, nil, &stdout, &stderr)
+		code := Run(context.Background(), []string{"version"}, nil, &stdout, &stderr)
 		if code != 1 {
 			t.Fatalf("expected exit 1, got %d (stderr=%q)", code, stderr.String())
 		}
@@ -89,7 +90,7 @@ func TestCLI_StartupPolicyFailClosedAndEnforcement(t *testing.T) {
 
 		t.Setenv("BONJOSKI_POLICY_ARDENT", `{"require_sandbox":true,"max_parallel_workers":1}`)
 		var stdout, stderr bytes.Buffer
-		code := runCLIWithIO([]string{"validate", examplePath, "--json"}, nil, &stdout, &stderr)
+		code := Run(context.Background(), []string{"validate", examplePath, "--json"}, nil, &stdout, &stderr)
 		if code != 1 || !strings.Contains(stdout.String(), "max_parallel_workers") {
 			t.Fatalf("expected max_parallel_workers policy failure, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 		}
@@ -98,7 +99,7 @@ func TestCLI_StartupPolicyFailClosedAndEnforcement(t *testing.T) {
 		t.Setenv("BONJOSKI_POLICY_ARDENT", `{"require_sandbox":true,"max_parallel_workers":2,"allowed_model_prefixes":["ollama/"]}`)
 		stdout.Reset()
 		stderr.Reset()
-		code = runCLIWithIO([]string{"validate", examplePath, "--json"}, nil, &stdout, &stderr)
+		code = Run(context.Background(), []string{"validate", examplePath, "--json"}, nil, &stdout, &stderr)
 		if code != 0 {
 			t.Fatalf("expected valid policy validate to succeed, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 		}
@@ -107,7 +108,7 @@ func TestCLI_StartupPolicyFailClosedAndEnforcement(t *testing.T) {
 		t.Setenv("BONJOSKI_POLICY_ARDENT", `{"require_sandbox":true,"allowed_model_prefixes":["ollama/gemma3:"]}`)
 		stdout.Reset()
 		stderr.Reset()
-		code = runCLIWithIO([]string{"validate", examplePath}, nil, &stdout, &stderr)
+		code = Run(context.Background(), []string{"validate", examplePath}, nil, &stdout, &stderr)
 		if code != 1 || !strings.Contains(stderr.String(), "allowed_model_prefixes") {
 			t.Fatalf("expected allowed_model_prefixes rejection, got code=%d stderr=%q", code, stderr.String())
 		}
@@ -141,7 +142,7 @@ tasks:
 
 		t.Setenv("BONJOSKI_POLICY_ARDENT", `{"require_sandbox":true,"max_attempts_per_case":1}`)
 		var stdout, stderr bytes.Buffer
-		code := runCLIWithIO([]string{"run", suitePath, "--attempts", "2"}, nil, &stdout, &stderr)
+		code := Run(context.Background(), []string{"run", suitePath, "--attempts", "2"}, nil, &stdout, &stderr)
 		if code != 1 || !strings.Contains(stderr.String(), "max_attempts_per_case") {
 			t.Fatalf("expected max_attempts_per_case failure, got code=%d stderr=%q", code, stderr.String())
 		}

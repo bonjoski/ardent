@@ -14,7 +14,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/bonjoski/ardent/pkg/suite"
+	"github.com/bonjoski/ardent/internal/suite"
 	kitepvp "github.com/bonjoski/kit/epvp"
 )
 

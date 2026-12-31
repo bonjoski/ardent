@@ -21,7 +21,7 @@ func (p *SlotPool) acquirePlatform(ctx context.Context) (func(), error) {
 	if err != nil {
 		return nil, fmt.Errorf("open slot dir: %w", err)
 	}
-	defer root.Close()
+	defer func() { _ = root.Close() }()
 
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()

@@ -17,10 +17,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bonjoski/ardent/pkg/provider"
-	"github.com/bonjoski/ardent/pkg/sandbox"
-	"github.com/bonjoski/ardent/pkg/store"
-	"github.com/bonjoski/ardent/pkg/suite"
+	"github.com/bonjoski/ardent/internal/provider"
+	"github.com/bonjoski/ardent/internal/sandbox"
+	"github.com/bonjoski/ardent/internal/store"
+	"github.com/bonjoski/ardent/internal/suite"
 )
 
 func createSampleGitRepo(t *testing.T) string {
@@ -591,7 +591,9 @@ func TestRun_PreflightRunsBeforeLocksmithPrefetch(t *testing.T) {
 			if c.ID == "dead-remote" {
 				return &fakeProviderClient{
 					preflightFn: func(_ context.Context, _ string) error { return syscall.ECONNREFUSED },
-					generateFn:  func(_ context.Context, _ provider.GenerateRequest) (*provider.GenerateResponse, error) { return nil, nil },
+					generateFn: func(_ context.Context, _ provider.GenerateRequest) (*provider.GenerateResponse, error) {
+						return nil, nil
+					},
 				}, nil
 			}
 			return &fakeProviderClient{

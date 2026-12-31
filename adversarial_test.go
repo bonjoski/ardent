@@ -17,12 +17,12 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/bonjoski/ardent/pkg/grader"
-	"github.com/bonjoski/ardent/pkg/provider"
-	"github.com/bonjoski/ardent/pkg/runner"
-	"github.com/bonjoski/ardent/pkg/sandbox"
-	"github.com/bonjoski/ardent/pkg/store"
-	"github.com/bonjoski/ardent/pkg/suite"
+	"github.com/bonjoski/ardent/internal/grader"
+	"github.com/bonjoski/ardent/internal/provider"
+	"github.com/bonjoski/ardent/internal/runner"
+	"github.com/bonjoski/ardent/internal/sandbox"
+	"github.com/bonjoski/ardent/internal/store"
+	"github.com/bonjoski/ardent/internal/suite"
 )
 
 func initAdversarialRepo(t *testing.T) string {

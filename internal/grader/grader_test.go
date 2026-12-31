@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bonjoski/ardent/pkg/sandbox"
-	"github.com/bonjoski/ardent/pkg/suite"
+	"github.com/bonjoski/ardent/internal/sandbox"
+	"github.com/bonjoski/ardent/internal/suite"
 	"golang.org/x/sys/unix"
 )
 
