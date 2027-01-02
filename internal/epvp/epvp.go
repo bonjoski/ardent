@@ -120,8 +120,7 @@ func LoadFromEnvValue(raw string, isSet bool) (Policy, bool, error) {
 }
 
 func wrapPolicyInvalid(err error) error {
-	var pe *kitepvp.PolicyError
-	if errors.As(err, &pe) {
+	if pe, ok := errors.AsType[*kitepvp.PolicyError](err); ok {
 		return fmt.Errorf("%w: field %s (%s): %s", ErrPolicyInvalid, pe.Field, pe.Code, pe.Message)
 	}
 	return fmt.Errorf("%w: %s", ErrPolicyInvalid, err.Error())

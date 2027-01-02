@@ -41,10 +41,10 @@ func NewLoopbackHTTPClient(timeout time.Duration) *http.Client {
 			tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 				conn, dErr := baseDial(ctx, network, addr)
 				if dErr != nil {
-					var dnsErr *net.DNSError
+					_, isDNSErr := errors.AsType[*net.DNSError](dErr)
 					if errors.Is(dErr, safehttp.ErrNonLoopback) ||
 						errors.Is(dErr, safehttp.ErrBlockedIP) ||
-						errors.As(dErr, &dnsErr) ||
+						isDNSErr ||
 						strings.HasPrefix(dErr.Error(), "safehttp:") {
 						return nil, fmt.Errorf("%w: %w", ErrSSRFBlocked, dErr)
 					}

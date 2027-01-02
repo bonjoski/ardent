@@ -11,7 +11,6 @@ import (
 
 	"github.com/bonjoski/ardent/internal/sandbox"
 	"github.com/bonjoski/ardent/internal/suite"
-	"golang.org/x/sys/unix"
 )
 
 func TestValidatePatch_BlocksTestTamperingAndTraps(t *testing.T) {
@@ -149,9 +148,7 @@ func TestSanitizeWorkspaceInodes_BlocksSymlinkAndFIFO(t *testing.T) {
 
 	// FIFO trap
 	fifo := filepath.Join(dir, "pipe")
-	if err := unix.Mkfifo(fifo, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	mkfifoTest(t, fifo)
 	if err := SanitizeWorkspaceInodes(dir); !errors.Is(err, ErrIllegalInode) {
 		t.Fatalf("expected ErrIllegalInode for FIFO, got %v", err)
 	}

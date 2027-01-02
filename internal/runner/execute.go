@@ -14,6 +14,7 @@ import (
 	"github.com/bonjoski/ardent/internal/sandbox"
 	"github.com/bonjoski/ardent/internal/store"
 	"github.com/bonjoski/ardent/internal/suite"
+	"github.com/bonjoski/kit/resilience"
 )
 
 type trialEnv struct {
@@ -251,7 +252,7 @@ func runDirectLLMTrial(trialCtx context.Context, env trialEnv, tr *store.TrialRe
 	if err != nil {
 		if provider.IsTransportError(err) {
 			env.candState.breaker.recordTransportErr(err)
-		} else if !errors.Is(err, context.Canceled) {
+		} else if !errors.Is(err, context.Canceled) && !errors.Is(err, resilience.ErrCircuitOpen) {
 			env.candState.breaker.recordReachable()
 		}
 		tr.Duration = time.Since(start)

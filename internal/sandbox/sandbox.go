@@ -308,8 +308,7 @@ func runCappedWithCache(ctx context.Context, workspaceDir, bin string, args []st
 			res.ExitCode = 124
 			return res, nil
 		}
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
+		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
 			res.ExitCode = exitErr.ExitCode()
 			return res, nil
 		}

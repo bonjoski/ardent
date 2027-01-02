@@ -254,8 +254,7 @@ func rejectLocalGitFilters(ctx context.Context, repoPath string) error {
 		names := strings.Join(strings.Fields(outBuf.String()), ", ")
 		return fmt.Errorf("security violation: refusing git archive with configured filter driver(s): %s", names)
 	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok && exitErr.ExitCode() == 1 {
 		// Exit code 1 means no matching config keys exist (expected safe state).
 		return nil
 	}

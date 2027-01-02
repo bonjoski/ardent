@@ -68,28 +68,22 @@ func IsTransportError(err error) bool {
 	if errors.Is(err, ErrSSRFBlocked) || errors.Is(err, safehttp.ErrBlockedIP) || errors.Is(err, safehttp.ErrNonLoopback) {
 		return true
 	}
-	var netOpErr *net.OpError
-	if errors.As(err, &netOpErr) {
+	if _, ok := errors.AsType[*net.OpError](err); ok {
 		return true
 	}
-	var dnsErr *net.DNSError
-	if errors.As(err, &dnsErr) {
+	if _, ok := errors.AsType[*net.DNSError](err); ok {
 		return true
 	}
-	var tlsRecordErr tls.RecordHeaderError
-	if errors.As(err, &tlsRecordErr) {
+	if _, ok := errors.AsType[tls.RecordHeaderError](err); ok {
 		return true
 	}
-	var certUnknownErr x509.UnknownAuthorityError
-	if errors.As(err, &certUnknownErr) {
+	if _, ok := errors.AsType[x509.UnknownAuthorityError](err); ok {
 		return true
 	}
-	var certInvalidErr x509.CertificateInvalidError
-	if errors.As(err, &certInvalidErr) {
+	if _, ok := errors.AsType[x509.CertificateInvalidError](err); ok {
 		return true
 	}
-	var certHostErr x509.HostnameError
-	if errors.As(err, &certHostErr) {
+	if _, ok := errors.AsType[x509.HostnameError](err); ok {
 		return true
 	}
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) {

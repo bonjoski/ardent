@@ -3,22 +3,273 @@ package provider
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/bonjoski/ardent/internal/suite"
+	"github.com/bonjoski/kit/resilience"
 	"github.com/bonjoski/kit/safehttp"
 )
+
+type httpStatusError struct {
+	Provider   string
+	StatusCode int
+	Body       string
+	RetryAfter time.Duration
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("%s HTTP %d: %s", e.Provider, e.StatusCode, e.Body)
+}
+
+func defaultRetryConfig() resilience.RetryConfig {
+	return resilience.RetryConfig{
+		MaxAttempts: 3,
+		BaseDelay:   100 * time.Millisecond,
+		MaxDelay:    2 * time.Second,
+		Jitter:      resilience.JitterFull,
+	}
+}
+
+func newProviderBreaker() *resilience.Breaker {
+	b, err := resilience.NewBreaker(resilience.BreakerConfig{
+		FailureThreshold:  5,
+		ResetTimeout:      30 * time.Second,
+		HalfOpenMaxProbes: 1,
+		SuccessThreshold:  1,
+		ShouldTrip:        shouldTripProviderBreaker,
+	})
+	if err != nil {
+		panic(fmt.Sprintf("provider: invalid breaker config: %v", err))
+	}
+	return b
+}
+
+func shouldTripProviderBreaker(err error) bool {
+	if err == nil ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, ErrSSRFBlocked) ||
+		errors.Is(err, safehttp.ErrBlockedIP) ||
+		errors.Is(err, safehttp.ErrNonLoopback) {
+		return false
+	}
+	if statusErr, ok := errors.AsType[*httpStatusError](err); ok {
+		return resilience.IsTransientHTTPStatus(statusErr.StatusCode)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	return IsTransportError(err)
+}
+
+func parseRetryAfter(raw string, maxDelay time.Duration) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	maxSecs := int64(math.MaxInt64 / int64(time.Second))
+	if maxDelay > 0 {
+		if capSecs := int64(maxDelay / time.Second); capSecs < maxSecs {
+			maxSecs = capSecs
+		}
+	}
+	if secs, err := strconv.ParseInt(raw, 10, 64); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		if secs > maxSecs {
+			if maxDelay > 0 {
+				return maxDelay
+			}
+			return time.Duration(maxSecs) * time.Second
+		}
+		d := time.Duration(secs) * time.Second
+		if maxDelay > 0 && d > maxDelay {
+			return maxDelay
+		}
+		return d
+	} else if numErr, ok := errors.AsType[*strconv.NumError](err); ok && errors.Is(numErr.Err, strconv.ErrRange) {
+		if !strings.HasPrefix(raw, "-") {
+			if maxDelay > 0 {
+				return maxDelay
+			}
+			return time.Duration(maxSecs) * time.Second
+		}
+		return 0
+	}
+	if t, err := http.ParseTime(raw); err == nil {
+		d := time.Until(t)
+		if d <= 0 {
+			return 0
+		}
+		if maxDelay > 0 && d > maxDelay {
+			return maxDelay
+		}
+		return d
+	}
+	return 0
+}
+
+func cryptoRandFloat64() float64 {
+	var buf [8]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return 0.5
+	}
+	// Top 53 bits for uniform [0.0, 1.0).
+	u := binary.BigEndian.Uint64(buf[:]) >> 11
+	return float64(u) / (1 << 53)
+}
+
+func waitRetryAfter(ctx context.Context, d, maxDelay time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	if maxDelay > 0 && d > maxDelay {
+		d = maxDelay
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func readBoundedBody(body io.Reader) ([]byte, error) {
+	raw, err := safehttp.ReadBounded(body, MaxResponseBytes)
+	if err != nil {
+		if errors.Is(err, safehttp.ErrBodyTooLarge) {
+			return nil, fmt.Errorf("provider response exceeded %d byte cap", MaxResponseBytes)
+		}
+		return nil, err
+	}
+	return raw, nil
+}
+
+func doResilientPostJSON(
+	ctx context.Context,
+	client *http.Client,
+	breaker *resilience.Breaker,
+	retryCfg resilience.RetryConfig,
+	providerName, endpoint string,
+	bodyBytes []byte,
+	apiKey string,
+) ([]byte, error) {
+	if client == nil {
+		return nil, fmt.Errorf("%s: HTTP client is nil", providerName)
+	}
+	if retryCfg.MaxAttempts < 1 {
+		retryCfg = defaultRetryConfig()
+	}
+
+	var result []byte
+	run := func(runCtx context.Context) error {
+		var (
+			pendingRetryAfter atomic.Bool
+			waitCancelErr     error
+		)
+		cfg := retryCfg
+		origRand := cfg.RandFloat64
+		if cfg.Jitter == resilience.JitterFull {
+			cfg.RandFloat64 = func() float64 {
+				if pendingRetryAfter.Swap(false) {
+					return 0
+				}
+				if origRand != nil {
+					return origRand()
+				}
+				return cryptoRandFloat64()
+			}
+		}
+
+		isTransient := func(err error) bool {
+			statusErr, ok := errors.AsType[*httpStatusError](err)
+			if !ok {
+				return false
+			}
+			// Only retry 429/503 on POST: both signal rejection before processing, with replayable bodyBytes.
+			if statusErr.StatusCode != http.StatusTooManyRequests &&
+				statusErr.StatusCode != http.StatusServiceUnavailable {
+				return false
+			}
+			if statusErr.RetryAfter > 0 {
+				if wErr := waitRetryAfter(runCtx, statusErr.RetryAfter, cfg.MaxDelay); wErr != nil {
+					waitCancelErr = wErr
+					return false
+				}
+				pendingRetryAfter.Store(true)
+			}
+			return true
+		}
+
+		err := resilience.Retry(runCtx, cfg, isTransient, func(attemptCtx context.Context) error {
+			httpReq, err := http.NewRequestWithContext(attemptCtx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+			if err != nil {
+				return err
+			}
+			httpReq.Header.Set("Content-Type", "application/json")
+			if trimmedKey := strings.TrimSpace(apiKey); trimmedKey != "" {
+				httpReq.Header.Set("Authorization", "Bearer "+trimmedKey)
+			}
+
+			resp, err := client.Do(httpReq)
+			if err != nil {
+				return err
+			}
+			raw, readErr := readBoundedBody(resp.Body)
+			if resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			if readErr != nil {
+				return readErr
+			}
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				return &httpStatusError{
+					Provider:   providerName,
+					StatusCode: resp.StatusCode,
+					Body:       strings.TrimSpace(string(raw)),
+					RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), cfg.MaxDelay),
+				}
+			}
+			result = raw
+			return nil
+		})
+		if waitCancelErr != nil {
+			return waitCancelErr
+		}
+		return err
+	}
+
+	var err error
+	if breaker != nil {
+		err = breaker.Do(ctx, run)
+	} else {
+		err = run(ctx)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
 
 // OllamaClient talks to a loopback-pinned local Ollama daemon (/api/chat).
 type OllamaClient struct {
 	Endpoint string
 	HTTP     *http.Client
+	breaker  *resilience.Breaker
+	retryCfg resilience.RetryConfig
 }
 
 // NewOllamaClient creates a strictly loopback-pinned Ollama client.
@@ -29,6 +280,8 @@ func NewOllamaClient(endpoint string, timeout time.Duration) (*OllamaClient, err
 	return &OllamaClient{
 		Endpoint: strings.TrimRight(endpoint, "/"),
 		HTTP:     NewLoopbackHTTPClient(timeout),
+		breaker:  newProviderBreaker(),
+		retryCfg: defaultRetryConfig(),
 	}, nil
 }
 
@@ -155,27 +408,9 @@ func (c *OllamaClient) Generate(ctx context.Context, req GenerateRequest) (*Gene
 	}
 
 	start := time.Now()
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.Endpoint+"/api/chat", bytes.NewReader(bodyBytes))
+	raw, err := doResilientPostJSON(ctx, c.HTTP, c.breaker, c.retryCfg, "ollama", c.Endpoint+"/api/chat", bodyBytes, "")
 	if err != nil {
 		return nil, err
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.HTTP.Do(httpReq)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	raw, err := safehttp.ReadBounded(resp.Body, MaxResponseBytes)
-	if err != nil {
-		if errors.Is(err, safehttp.ErrBodyTooLarge) {
-			return nil, fmt.Errorf("provider response exceeded %d byte cap", MaxResponseBytes)
-		}
-		return nil, err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("ollama HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 
 	var parsed struct {
@@ -200,6 +435,8 @@ func (c *OllamaClient) Generate(ctx context.Context, req GenerateRequest) (*Gene
 type OpenAICompatClient struct {
 	Endpoint string
 	HTTP     *http.Client
+	breaker  *resilience.Breaker
+	retryCfg resilience.RetryConfig
 }
 
 // NewMLXClient creates a strictly loopback-pinned MLX / llama.cpp OpenAI-compatible client.
@@ -210,6 +447,8 @@ func NewMLXClient(endpoint string, timeout time.Duration) (*OpenAICompatClient, 
 	return &OpenAICompatClient{
 		Endpoint: strings.TrimRight(endpoint, "/"),
 		HTTP:     NewLoopbackHTTPClient(timeout),
+		breaker:  newProviderBreaker(),
+		retryCfg: defaultRetryConfig(),
 	}, nil
 }
 
@@ -221,6 +460,8 @@ func NewOpenAICompatClient(endpoint string, timeout time.Duration) (*OpenAICompa
 	return &OpenAICompatClient{
 		Endpoint: strings.TrimRight(endpoint, "/"),
 		HTTP:     NewRemoteHTTPClient(timeout),
+		breaker:  newProviderBreaker(),
+		retryCfg: defaultRetryConfig(),
 	}, nil
 }
 
@@ -313,30 +554,9 @@ func (c *OpenAICompatClient) Generate(ctx context.Context, req GenerateRequest) 
 	}
 
 	start := time.Now()
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	raw, err := doResilientPostJSON(ctx, c.HTTP, c.breaker, c.retryCfg, "openai-compat", endpoint, bodyBytes, req.APIKey)
 	if err != nil {
 		return nil, err
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	if strings.TrimSpace(req.APIKey) != "" {
-		httpReq.Header.Set("Authorization", "Bearer "+strings.TrimSpace(req.APIKey))
-	}
-
-	resp, err := c.HTTP.Do(httpReq)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	raw, err := safehttp.ReadBounded(resp.Body, MaxResponseBytes)
-	if err != nil {
-		if errors.Is(err, safehttp.ErrBodyTooLarge) {
-			return nil, fmt.Errorf("provider response exceeded %d byte cap", MaxResponseBytes)
-		}
-		return nil, err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("openai-compat HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 
 	var parsed struct {

@@ -21,6 +21,7 @@ import (
 	"github.com/bonjoski/ardent/internal/sandbox"
 	"github.com/bonjoski/ardent/internal/store"
 	"github.com/bonjoski/ardent/internal/suite"
+	"github.com/bonjoski/kit/resilience"
 )
 
 func createSampleGitRepo(t *testing.T) string {
@@ -1435,5 +1436,62 @@ func TestRun_FailFastAttemptsStopsRemainingAttemptsPerPair(t *testing.T) {
 	// Total executed trials = 2 candidates * (1 + 2 + 4) = 14 (not 24).
 	if rep.Run.TotalTrials != 14 || rep.Run.PassedTrials != 10 {
 		t.Fatalf("unexpected run totals: %+v", rep.Run)
+	}
+}
+
+func TestRunner_CircuitOpenDoesNotResetTransportBreaker(t *testing.T) {
+	repo := createSampleGitRepo(t)
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ardent", "evals.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	s := newJSONSuite(repo, 1, []suite.Candidate{
+		{ID: "cand", Provider: "ollama", Model: "m1"},
+	}, 6)
+	if normErr := s.NormalizeAndValidate(); normErr != nil {
+		t.Fatal(normErr)
+	}
+
+	var calls atomic.Int32
+	rep, err := Run(context.Background(), s, Options{
+		Store:    st,
+		TraceDir: filepath.Join(tmp, "traces"),
+		SlotDir:  filepath.Join(tmp, "slots"),
+		ClientFactory: func(_ suite.Candidate, _ time.Duration) (provider.Client, error) {
+			return &fakeProviderClient{
+				generateFn: func(_ context.Context, _ provider.GenerateRequest) (*provider.GenerateResponse, error) {
+					n := calls.Add(1)
+					switch n {
+					case 1, 2:
+						return nil, syscall.ECONNREFUSED
+					case 3:
+						// Provider resilience.Breaker open must NOT reset transport breaker's consecutive count.
+						return nil, resilience.ErrCircuitOpen
+					case 4:
+						return nil, syscall.ECONNREFUSED
+					default:
+						return &provider.GenerateResponse{Content: `{"ok":true}`}, nil
+					}
+				},
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if calls.Load() != 4 {
+		t.Fatalf("expected transport breaker to trip on 4th call (3rd transport error), got %d calls", calls.Load())
+	}
+	openTrials := 0
+	for _, tr := range rep.Trials {
+		if strings.Contains(tr.FailureReason, "circuit breaker open") {
+			openTrials++
+		}
+	}
+	if openTrials != 2 {
+		t.Fatalf("expected 2 transport-breaker short-circuited trials, got %d", openTrials)
 	}
 }

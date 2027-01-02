@@ -131,8 +131,7 @@ func ExtractWorkspacePatch(ctx context.Context, cleanDir, candidateDir string) (
 		return nil, fmt.Errorf("%w: workspace diff exceeded %d byte cap", ErrUnsafePatch, MaxPatchBytes)
 	}
 	if err != nil {
-		var exitErr *exec.ExitError
-		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+		if exitErr, ok := errors.AsType[*exec.ExitError](err); !ok || exitErr.ExitCode() != 1 {
 			return nil, fmt.Errorf("git diff failed: %w (%s)", err, strings.TrimSpace(errBuf.buf.String()))
 		}
 	}

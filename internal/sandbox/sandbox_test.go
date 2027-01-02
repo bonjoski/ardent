@@ -11,8 +11,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"golang.org/x/sys/unix"
 )
 
 func TestSlotPool_EnforcesBoundedConcurrency(t *testing.T) {
@@ -346,9 +344,7 @@ func TestCopyDirConfined_RefusesSymlinkAndFIFO(t *testing.T) {
 
 	// FIFO refused.
 	fifoSrc := t.TempDir()
-	if err := unix.Mkfifo(filepath.Join(fifoSrc, "pipe"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	mkfifoTest(t, filepath.Join(fifoSrc, "pipe"))
 	if err := copyDirConfined(context.Background(), fifoSrc, t.TempDir()); err == nil {
 		t.Fatal("expected FIFO to be refused by copyDirConfined")
 	}

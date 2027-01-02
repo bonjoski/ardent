@@ -171,9 +171,8 @@ func runWaveGroup(ctx context.Context, waves []candidateWave, groupWorkers, maxA
 		inFlight[picked.state]++
 		mu.Unlock()
 
-		wg.Add(1)
-		go func(j trialJob) {
-			defer wg.Done()
+		j := picked
+		wg.Go(func() {
 			var (
 				tr  store.TrialResult
 				ran bool
@@ -195,6 +194,6 @@ func runWaveGroup(ctx context.Context, waves []candidateWave, groupWorkers, maxA
 			}
 			tr = runOneJob(j)
 			ran = true
-		}(picked)
+		})
 	}
 }
