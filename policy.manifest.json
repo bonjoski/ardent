@@ -4,7 +4,7 @@
   "epvp_version": "1.0",
   "tool": "ardent",
   "display_name": "Ardent Model & Prompt Eval Harness",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Local sovereign model and prompt coding-task A/B evaluation harness with split-brain sandboxed grading and failure tracing.",
   "category": "observability",
   "documentation_url": "https://github.com/bonjoski/ardent/blob/main/README.md",

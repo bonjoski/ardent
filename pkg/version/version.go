@@ -4,7 +4,7 @@ import "github.com/bonjoski/kit/buildinfo"
 
 // Version is the canonical semantic version of ardent.
 // Overridden at build time via -ldflags "-X github.com/bonjoski/ardent/pkg/version.Version=..."
-var Version = "0.2.1"
+var Version = "0.3.0"
 
 // Commit and Date are optionally overridden via -ldflags at release time.
 var (
