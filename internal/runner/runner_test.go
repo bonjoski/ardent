@@ -452,6 +452,8 @@ func TestRun_LocalGPUCandidateBarrierAndPerCandidateWorkers(t *testing.T) {
 					}
 					mu.Unlock()
 
+					// Real-OS hold window required: keeps flock SlotPool and local GPU barrier occupied
+					// long enough for concurrent scheduling overlap or worker-limit violations to surface.
 					time.Sleep(25 * time.Millisecond)
 
 					mu.Lock()
@@ -498,12 +500,16 @@ func TestRun_NonLocalGroupNoHeadOfLineBlocking(t *testing.T) {
 	}
 
 	var (
-		mu       sync.Mutex
-		activeA  int
-		activeB  int
-		maxA     int
-		maxTotal int
-		bothLive bool
+		mu        sync.Mutex
+		activeA   int
+		activeB   int
+		maxA      int
+		maxTotal  int
+		bothLive  bool
+		aInFlight = make(chan struct{})
+		bInFlight = make(chan struct{})
+		aOnce     sync.Once
+		bOnce     sync.Once
 	)
 
 	_, err = Run(context.Background(), s, Options{
@@ -530,7 +536,19 @@ func TestRun_NonLocalGroupNoHeadOfLineBlocking(t *testing.T) {
 					}
 					mu.Unlock()
 
-					time.Sleep(25 * time.Millisecond)
+					if c.ID == "remote-a" {
+						aOnce.Do(func() { close(aInFlight) })
+						select {
+						case <-bInFlight:
+						case <-time.After(2 * time.Second):
+						}
+					} else {
+						bOnce.Do(func() { close(bInFlight) })
+						select {
+						case <-aInFlight:
+						case <-time.After(2 * time.Second):
+						}
+					}
 
 					mu.Lock()
 					if c.ID == "remote-a" {
@@ -980,6 +998,8 @@ func TestRun_SharedGraderGoCacheNeverMountedIntoAgentAndPhaseTelemetry(t *testin
 		ClientFactory: func(_ suite.Candidate, _ time.Duration) (provider.Client, error) {
 			return &fakeProviderClient{
 				generateFn: func(_ context.Context, _ provider.GenerateRequest) (*provider.GenerateResponse, error) {
+					// Real wall-clock delay required: Run measures InferenceDuration via time.Since
+					// alongside real subprocess grading and asserts >= 30ms.
 					time.Sleep(45 * time.Millisecond)
 					return &provider.GenerateResponse{Content: fixDiff, OutputTokens: 20}, nil
 				},
@@ -1157,7 +1177,6 @@ func TestRun_TrialCacheHitMissEligibilityAndInvalidation(t *testing.T) {
 			generateFn: func(_ context.Context, _ provider.GenerateRequest) (*provider.GenerateResponse, error) {
 				ptr, _ := callsByCand.LoadOrStore(c.ID, new(atomic.Int32))
 				ptr.(*atomic.Int32).Add(1)
-				time.Sleep(25 * time.Millisecond)
 				return &provider.GenerateResponse{Content: `{"ok":true}`, PromptTokens: 15, OutputTokens: 30}, nil
 			},
 		}, nil

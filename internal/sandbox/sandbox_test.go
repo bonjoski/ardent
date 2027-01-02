@@ -44,6 +44,8 @@ func TestSlotPool_EnforcesBoundedConcurrency(t *testing.T) {
 					break
 				}
 			}
+			// Real-OS hold window required: keeps the flock lockfile slot occupied so concurrent
+			// goroutines contend on the 2-slot SlotPool.
 			time.Sleep(35 * time.Millisecond)
 			active.Add(-1)
 			rel()

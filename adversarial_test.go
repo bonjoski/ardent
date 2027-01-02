@@ -368,6 +368,8 @@ func TestAdversarial_ConcurrentN8MatrixRaceStress(t *testing.T) {
 				}
 			}
 			_ = leases.Get("SHARED_KEY")
+			// Real-OS hold window required: keeps the flock SlotPool occupied across concurrent
+			// SQLite WAL trial writes to exercise bounded 2-slot contention.
 			time.Sleep(15 * time.Millisecond)
 			if err := st.RecordTrial(store.TrialResult{
 				RunID:       runID,
